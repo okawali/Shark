@@ -606,6 +606,19 @@ namespace Shark.Tests
             }
         }
 
+        [Fact]
+        public void ServerEndpoint_FormatsTransportNameAndBracketsIpv6()
+        {
+            var quicServer = new ServerEndpoint { Address = "www.norgerman.com", Port = 8654 };
+            Assert.Equal("www.norgerman.com:8654/quic", quicServer.ToString("quic"));
+            Assert.Equal("www.norgerman.com:8654", quicServer.ToString());
+            Assert.Equal(quicServer, new ServerEndpoint { Address = "WWW.NORGERMAN.COM", Port = 8654 });
+
+            var ipv6Server = new ServerEndpoint { Address = "::1", Port = 12306 };
+            Assert.Equal("[::1]:12306/quic", ipv6Server.ToString("quic"));
+            Assert.Equal("[::1]:12306/tcp", ipv6Server.ToString("tcp"));
+        }
+
         // =========================================================================
         // Helpers
         // =========================================================================

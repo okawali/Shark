@@ -11,7 +11,7 @@ namespace Shark.Net.Client
     {
         IServiceProvider ServiceProvider { get; }
         ILogger Logger { get; }
-        HostData Remote { get; }
+        ServerEndpoint Remote { get; }
         bool Disposed { get; }
         IDictionary<int, ISharkClient> Sharks { get; }
         IDictionary<int, IProxyClient> Clients { get; }

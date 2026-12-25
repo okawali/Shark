@@ -7,7 +7,7 @@ namespace Shark.Options
 {
     public class ProxyRemoteOptions
     {
-        public HostData Remote { set; get; } = new() { Address = "127.0.0.1", Port = 12306 };
+        public ServerEndpoint Remote { set; get; } = new() { Address = "127.0.0.1", Port = 12306 };
 
         /// <summary>
         /// Maximum pooled tunnel connections to the Shark server (<c>0</c> = unlimited).

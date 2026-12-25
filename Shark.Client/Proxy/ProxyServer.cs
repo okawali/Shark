@@ -43,8 +43,18 @@ namespace Shark.Client.Proxy
         public int MaxCount => ProxyOptions.Value.MaxClientCount;
         internal int EffectiveMaxPoolSize => MaxCount == 0 ? DefaultAutoMaxPoolSize : MaxCount;
         public IOptions<ProxyRemoteOptions> ProxyOptions { get; }
-        public HostData Remote => ProxyOptions.Value.Remote;
+        public ServerEndpoint Remote => ProxyOptions.Value.Remote;
         public IServiceProvider ServiceProvider { get; }
+
+        protected string RemoteDisplay => Remote.ToString(ResolveConfiguredTransportName());
+
+        private string ResolveConfiguredTransportName()
+        {
+            string? configured = ProxyOptions.Value.Transport;
+            return string.IsNullOrWhiteSpace(configured)
+                ? SharkDefaults.DefaultTransportName
+                : configured.Trim().ToLowerInvariant();
+        }
 
         protected ProxyServer(IServiceProvider serviceProvider, IOptions<ProxyRemoteOptions> options)
         {
@@ -255,7 +265,7 @@ namespace Shark.Client.Proxy
 
                     try
                     {
-                        Logger.LogDebug("Creating new shark tunnel connection to {Remote}", Remote);
+                        Logger.LogDebug("Creating new shark tunnel connection to {Remote}", RemoteDisplay);
                         scope = ServiceProvider.CreateAsyncScope();
                         tunnel = scope.ServiceProvider.GetRequiredService<ITunnelClient>();
                         if (!_sharkScopes.TryAdd(tunnel, scope))
@@ -322,14 +332,15 @@ namespace Shark.Client.Proxy
                             await scope.DisposeAsync().ConfigureAwait(false);
                         }
 
+                        string remoteEndpoint = Remote.ToString(tunnel?.TransportName ?? ResolveConfiguredTransportName());
                         if (ex is OperationCanceledException &&
                             !cancellationToken.IsCancellationRequested &&
                             !_lifetimeCancellation.IsCancellationRequested)
                         {
-                            throw new SharkException($"Timed out connecting to remote shark server {Remote}.", ex);
+                            throw new SharkException($"Timed out connecting to remote shark server {remoteEndpoint}.", ex);
                         }
 
-                        Logger.LogWarning(ex, "Connect to remote shark server {Remote} failed", Remote);
+                        Logger.LogWarning(ex, "Connect to remote shark server {Remote} failed", remoteEndpoint);
                         throw;
                     }
                 }
@@ -343,7 +354,7 @@ namespace Shark.Client.Proxy
                     !cancellationToken.IsCancellationRequested &&
                     !_lifetimeCancellation.IsCancellationRequested)
                 {
-                    throw new SharkException($"Timed out waiting for an available shark connection to {Remote}.", ex);
+                    throw new SharkException($"Timed out waiting for an available shark connection to {RemoteDisplay}.", ex);
                 }
                 finally
                 {

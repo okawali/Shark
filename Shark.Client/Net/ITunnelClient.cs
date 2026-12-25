@@ -41,7 +41,7 @@ namespace Shark.Client.Net
         /// <summary>
         /// Connects to the remote Shark server, executes v9 mutual authentication, and starts background loops.
         /// </summary>
-        Task ConnectAndAuthenticateAsync(HostData remote, CancellationToken cancellationToken = default);
+        Task ConnectAndAuthenticateAsync(ServerEndpoint remote, CancellationToken cancellationToken = default);
 
         /// <summary>
         /// Connects to the remote Shark server, executes a secure 0-RTT (or 1-RTT fallback) Shark v9 handshake
@@ -50,7 +50,7 @@ namespace Shark.Client.Net
         /// to the pool immediately, and returns the opened first stream result.
         /// </summary>
         Task<TunnelOpenResult> ConnectAndOpenFirstStreamAsync(
-            HostData remote,
+            ServerEndpoint remote,
             int streamId,
             HostData target,
             TimeSpan connectTimeout,

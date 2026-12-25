@@ -239,11 +239,10 @@ namespace Shark.Client
                 .AddOptions<ProxyRemoteOptions>()
                 .Configure(options =>
                 {
-                    options.Remote = new HostData
+                    options.Remote = new ServerEndpoint
                     {
                         Address = remoteAddr,
-                        Port = remotePort,
-                        Type = RemoteType.Tcp
+                        Port = remotePort
                     };
                     options.MaxClientCount = maxPoolCount;
                     options.Transport = transport;

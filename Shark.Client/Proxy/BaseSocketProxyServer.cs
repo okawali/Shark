@@ -125,7 +125,7 @@ namespace Shark.Client.Proxy
                         BindingOptions.Value.Backlog);
                 }
 
-                Logger.LogInformation("Shark server {Remote}", Remote);
+                Logger.LogInformation("Shark server {Remote}", Remote.ToString(transport.Name));
             }
 
             return StartAcceptAllAsync(token);

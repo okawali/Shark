@@ -169,7 +169,7 @@ namespace Shark.Tests
                 var acceptTask = listener.AcceptAsync().AsTask();
                 await using (var clientConn = await quic.ConnectAsync(new ProxyRemoteOptions
                 {
-                    Remote = new HostData { Address = "127.0.0.1", Port = port },
+                    Remote = new ServerEndpoint { Address = "127.0.0.1", Port = port },
                     Transport = "quic",
                     ServerCertificateSha256 = expectedPinHex,
                     AllowSelfSignedServerCertificate = false
@@ -186,7 +186,7 @@ namespace Shark.Tests
                 {
                     await using var _ = await quic.ConnectAsync(new ProxyRemoteOptions
                     {
-                        Remote = new HostData { Address = "127.0.0.1", Port = port },
+                        Remote = new ServerEndpoint { Address = "127.0.0.1", Port = port },
                         Transport = "quic",
                         ServerCertificateSha256 = wrongPinHex,
                         AllowSelfSignedServerCertificate = false

@@ -169,7 +169,18 @@ namespace Shark.Tests
             Assert.True(new BindingOptions { Backlog = 0 }.ValidateResult().Failed);
             Assert.True(new ProxyRemoteOptions { MaxClientCount = -1 }.ValidateResult().Failed);
             Assert.True(new ProxyRemoteOptions { ServerCertificateSha256 = "not-hex" }.ValidateResult().Failed);
+            Assert.True(new ProxyRemoteOptions { Remote = new ServerEndpoint { Address = "", Port = 12306 } }.ValidateResult().Failed);
+            Assert.True(new ProxyRemoteOptions { Remote = new ServerEndpoint { Address = "127.0.0.1", Port = 0 } }.ValidateResult().Failed);
             Assert.True(new ProxyRemoteOptions().ValidateResult().Succeeded);
+
+            var quicEp = new ServerEndpoint { Address = "www.norgerman.com", Port = 8654 };
+            Assert.Equal("www.norgerman.com:8654", quicEp.ToString());
+            Assert.Equal("www.norgerman.com:8654/quic", quicEp.ToString("quic"));
+            Assert.Equal(quicEp, new ServerEndpoint { Address = "WWW.NORGERMAN.COM", Port = 8654 });
+            Assert.Equal(quicEp.GetHashCode(), new ServerEndpoint { Address = "WWW.NORGERMAN.COM", Port = 8654 }.GetHashCode());
+            Assert.Equal("[::1]:12306/quic", new ServerEndpoint { Address = "::1", Port = 12306 }.ToString("quic"));
+            Assert.Throws<SharkException>(() => new ServerEndpoint { Address = " ", Port = 12306 }.Validate());
+            Assert.Throws<SharkException>(() => new ServerEndpoint { Address = "127.0.0.1", Port = 0 }.Validate());
         }
 
         [Fact]

@@ -136,8 +136,10 @@ namespace Shark.Client
 
         private ISymmetricCipher CreateTransientCipher() => ServiceProvider.GetByConfiguration<ISymmetricCipher>();
 
-        private string BuildServerCacheKey(HostData remote)
-            => $"{_transport.Name.Trim().ToLowerInvariant()}://{remote.Address.Trim().ToLowerInvariant()}:{remote.Port}";
+        private string BuildServerCacheKey(ServerEndpoint remote)
+        {
+            return $"{_transport.Name.Trim().ToLowerInvariant()}://{remote.ToString().ToLowerInvariant()}";
+        }
 
         private string EffectiveServerCacheKey => _serverCacheKey ?? BuildServerCacheKey(_remoteOptions.Remote);
 
@@ -172,18 +174,19 @@ namespace Shark.Client
             }
         }
 
-        public async Task ConnectAndAuthenticateAsync(HostData remote, CancellationToken cancellationToken = default)
+        async Task ITunnelClient.ConnectAndAuthenticateAsync(ServerEndpoint remote, CancellationToken cancellationToken)
         {
             ArgumentNullException.ThrowIfNull(remote);
+            remote.Validate();
 
-            await ConnectToAsync(0, remote.Address, remote.Port, RemoteType.Tcp, cancellationToken).ConfigureAwait(false);
+            await ConnectTransportAsync(remote, cancellationToken).ConfigureAwait(false);
             await AuthAsync(cancellationToken).ConfigureAwait(false);
 
             StartRuntimeLoops();
         }
 
         async Task<TunnelOpenResult> ITunnelClient.ConnectAndOpenFirstStreamAsync(
-            HostData remote,
+            ServerEndpoint remote,
             int streamId,
             HostData target,
             TimeSpan connectTimeout,
@@ -192,9 +195,10 @@ namespace Shark.Client
         {
             ArgumentNullException.ThrowIfNull(remote);
             ArgumentNullException.ThrowIfNull(target);
+            remote.Validate();
             target.Validate();
 
-            await ConnectToAsync(0, remote.Address, remote.Port, RemoteType.Tcp, cancellationToken).ConfigureAwait(false);
+            await ConnectTransportAsync(remote, cancellationToken).ConfigureAwait(false);
 
             if (_connection!.SupportsNativeStreamMultiplexing)
             {
@@ -1370,7 +1374,7 @@ namespace Shark.Client
             return ConnectToAsync(_, address.ToString(), port, type, cancellationToken);
         }
 
-        public async Task<ISocketClient> ConnectToAsync(
+        public Task<ISocketClient> ConnectToAsync(
             int _,
             string address,
             int port,
@@ -1379,12 +1383,20 @@ namespace Shark.Client
         {
             ArgumentException.ThrowIfNullOrWhiteSpace(address);
 
-            var targetRemote = new HostData
+            var targetRemote = new ServerEndpoint
             {
                 Address = address,
-                Port = checked((ushort)port),
-                Type = RemoteType.Tcp
+                Port = checked((ushort)port)
             };
+
+            return ConnectTransportAsync(targetRemote, cancellationToken);
+        }
+
+        private async Task<ISocketClient> ConnectTransportAsync(
+            ServerEndpoint targetRemote,
+            CancellationToken cancellationToken)
+        {
+            targetRemote.Validate();
 
             var connectOptions = new ProxyRemoteOptions
             {
@@ -1410,11 +1422,15 @@ namespace Shark.Client
             catch (OperationCanceledException ex) when (!cancellationToken.IsCancellationRequested && !_lifetimeCancellation.IsCancellationRequested)
             {
                 AbortTransport(MuxErrorCodes.NoError);
-                throw new SharkException($"Connecting to Shark server via '{TransportName}' timed out after {_connectTimeout}.", ex);
+                throw new SharkException(
+                    $"Connecting to Shark server {targetRemote.ToString(TransportName)} timed out after {_connectTimeout}.",
+                    ex);
             }
             catch (OperationCanceledException ex) when (_lifetimeCancellation.IsCancellationRequested)
             {
-                throw new SharkException($"Connecting to Shark server via '{TransportName}' was cancelled.", ex);
+                throw new SharkException(
+                    $"Connecting to Shark server {targetRemote.ToString(TransportName)} was cancelled.",
+                    ex);
             }
             catch
             {
