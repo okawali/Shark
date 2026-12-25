@@ -3,6 +3,6 @@
     public class GenericOptions<TService>
         where TService : class
     {
-        public string Name { get; set; }
+        public string? Name { get; set; }
     }
 }

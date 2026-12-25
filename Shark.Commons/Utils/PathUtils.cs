@@ -1,25 +1,39 @@
 ﻿using Microsoft.Extensions.Configuration;
+using System;
+using System.IO;
 using System.Text.RegularExpressions;
 
 namespace Shark.Utils
 {
     public static partial class PathUtils
     {
-        [GeneratedRegex("\\$\\{(.+?)\\}")]
+        [GeneratedRegex(@"\$\{(.+?)\}")]
         private static partial Regex PathReplacementRegex();
 
-        public static string ResolvePath(string origin, IConfiguration configuration)
+        /// <summary>
+        /// Replaces all <c>${key}</c> placeholders in <paramref name="origin"/> using values from
+        /// <paramref name="configuration"/> without interpreting <c>$</c> regex replacement tokens.
+        /// Unknown keys are left unchanged.
+        /// </summary>
+        public static string ResolvePath(string origin, IConfiguration? configuration)
         {
-            var match = PathReplacementRegex().Match(origin);
-
-            if (match.Success)
+            if (string.IsNullOrEmpty(origin) || configuration is null)
             {
-                var group = match.Groups[1].Value;
-
-                return origin[..match.Index] + match.Result(configuration[group]) + origin[(match.Index + match.Length)..];
+                return origin;
             }
 
-            return origin;
+            return PathReplacementRegex().Replace(
+                origin,
+                match => configuration[match.Groups[1].Value] ?? match.Value);
+        }
+
+        /// <summary>
+        /// Gets the application base directory without a trailing directory separator,
+        /// while preserving filesystem roots (such as <c>/</c> or <c>C:\</c>).
+        /// </summary>
+        public static string GetApplicationRoot()
+        {
+            return Path.TrimEndingDirectorySeparator(AppContext.BaseDirectory);
         }
     }
 }

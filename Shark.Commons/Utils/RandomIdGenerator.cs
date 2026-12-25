@@ -1,16 +1,31 @@
-using System;
+using System.Security.Cryptography;
+using System.Threading;
 
 namespace Shark.Utils
 {
     public static class RandomIdGenerator
     {
-        private static readonly Random _rand;
+        /// <summary>
+        /// Generates a cryptographically random, strictly positive non-zero 32-bit identifier.
+        /// Thread-safe across all concurrent callers.
+        /// </summary>
+        public static int NewId() => RandomNumberGenerator.GetInt32(1, int.MaxValue);
 
-        static RandomIdGenerator()
+        /// <summary>
+        /// Atomically allocates the next strictly positive non-zero stream identifier using lock-free
+        /// increment, safely wrapping around <see cref="int.MaxValue"/> without ever returning <c>0</c>
+        /// or negative values.
+        /// </summary>
+        public static int NextStreamId(ref int state)
         {
-            _rand = new Random();
+            while (true)
+            {
+                int next = Interlocked.Increment(ref state) & int.MaxValue;
+                if (next != 0)
+                {
+                    return next;
+                }
+            }
         }
-
-        public static int NewId() => _rand.Next();
     }
 }

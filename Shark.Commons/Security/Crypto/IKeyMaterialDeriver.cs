@@ -3,13 +3,24 @@
 namespace Shark.Security.Crypto
 {
     /// <summary>
-    /// Derives symmetric key material from a password and cipher requirements.
+    /// Derives domain-separated cryptographic keys during the Shark v9 handshake.
+    /// Implementations are registered as singletons and must be thread-safe.
     /// </summary>
-    public interface IKeyMaterialDeriver : IDisposable
+    public interface IKeyMaterialDeriver
     {
         /// <summary>
-        /// Derives the encryption key required by a cipher.
+        /// Gets the canonical name of this key deriver (for example, <c>"hkdf"</c>).
         /// </summary>
-        SymmetricKeyMaterial Derive(ReadOnlySpan<byte> password, CipherRequirements requirements);
+        string Name { get; }
+
+        /// <summary>
+        /// Derives key material directly into <paramref name="destination"/> from input key material,
+        /// salt, and domain-separation context info.
+        /// </summary>
+        void DeriveKey(
+            ReadOnlySpan<byte> ikm,
+            ReadOnlySpan<byte> salt,
+            ReadOnlySpan<byte> info,
+            Span<byte> destination);
     }
 }

@@ -4,11 +4,11 @@ namespace Shark.Client.Proxy
 {
     internal static class PipeConstants
     {
-        public const int BUFFER_SIZE = 1024 * 1024 * 4; // 4M
-        public const int PAUSE_WRITER_SIZE = 64 * 1024 * 1024; // 64M;
-        public const int RESUME_WRITER_SIZE = 64 * 1024 * 1024; // 64M;
+        public const int CopyBufferSize = 64 * 1024;
+        public const int MaxHttpHeaderBytes = 32 * 1024;
+        // Fits maximum 65,535-byte UDP payload + maximum 262-byte SOCKS5 UDP relay header + margin.
+        public const int UdpBufferSize = 66_048;
 
-        public static PipeOptions DefaultPipeOptions =>
-            new(minimumSegmentSize: BUFFER_SIZE, pauseWriterThreshold: PAUSE_WRITER_SIZE, resumeWriterThreshold: RESUME_WRITER_SIZE);
+        public static PipeOptions DefaultPipeOptions => PipeOptions.Default;
     }
 }

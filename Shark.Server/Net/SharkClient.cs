@@ -3,17 +3,17 @@ using Shark.Constants;
 using Shark.Data;
 using Shark.Net;
 using Shark.Net.Server;
+using Shark.Options;
 using Shark.Security.Authentication;
-using Shark.Security.Crypto;
 using Shark.Utils;
 using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Linq;
 using System.Net;
-using System.Text;
 using System.Text.Json;
 using System.Threading;
+using System.Threading.Channels;
 using System.Threading.Tasks;
 
 namespace Shark.Server.Net
@@ -22,206 +22,108 @@ namespace Shark.Server.Net
     {
         private readonly ConcurrentDictionary<int, ISocketClient> _remoteClients = new();
         private readonly ConcurrentDictionary<int, Task> _operations = new();
+        private readonly Channel<int> _disconnectChannel = Channel.CreateUnbounded<int>(new UnboundedChannelOptions
+        {
+            SingleReader = true,
+            SingleWriter = false
+        });
         private readonly Timer _authenticationTimer;
         private readonly CancellationTokenSource _lifetimeCancellation;
-        private readonly object _cipherSync = new();
-        private readonly SemaphoreSlim _writeSemaphore = new(1, 1);
-        private readonly Timer _disconnectTimer;
         private int _authenticated;
-        private int _disconnectCallbackRunning;
         private int _disposeState;
         private int _nextOperationId;
         private int _transportAborted;
+        private long _closeErrorCode = MuxErrorCodes.NoError;
 
         public int Id { get; private set; }
         public ISharkServer Server { get; }
         public IDictionary<int, ISocketClient> RemoteClients => _remoteClients;
-        public ConcurrentQueue<int> DisconnectQueue { get; } = new();
+        public abstract string TransportName { get; }
         public bool CanRead => !Disposed && !_lifetimeCancellation.IsCancellationRequested;
-        public abstract ILogger Logger { get; }
         public bool Disposed => Volatile.Read(ref _disposeState) != 0;
         public bool Initialized => Volatile.Read(ref _authenticated) != 0;
 
-        public abstract ISymmetricCipher Cipher { get; }
+        public abstract ILogger Logger { get; }
         public abstract IServiceProvider ServiceProvider { get; }
         protected abstract IAuthenticator Authenticator { get; }
-        protected object CipherSyncRoot => _cipherSync;
+        protected virtual bool UseBlockFraming => true;
+
         protected CancellationToken LifetimeToken => _lifetimeCancellation.Token;
-        protected static TimeSpan OperationTimeout => SharkDefaults.MaxWaitTime;
+        internal CancellationToken InternalLifetimeToken => _lifetimeCancellation.Token;
+        protected TimeSpan OperationTimeout { get; }
+        protected TimeSpan HandshakeTimeout { get; }
+        protected TimeSpan ConnectTimeout { get; }
+        internal TimeSpan InternalOperationTimeout => OperationTimeout;
+        internal TimeSpan InternalConnectTimeout => ConnectTimeout;
+        protected long CloseErrorCode => Volatile.Read(ref _closeErrorCode);
 
-        public abstract event Action<ISocketClient> RemoteDisconnected;
+        public abstract event Action<ISocketClient>? RemoteDisconnected;
 
-        protected SharkClient(SharkServer server, CancellationToken lifetimeToken)
+        protected SharkClient(
+            SharkServer server,
+            BindingOptions? bindingOptions,
+            CancellationToken lifetimeToken)
         {
+            ArgumentNullException.ThrowIfNull(server);
+
+            var options = bindingOptions ?? new BindingOptions();
             Id = RandomIdGenerator.NewId();
             Server = server;
+            OperationTimeout = TimeSpan.FromSeconds(Math.Max(1, options.MaxWaitTimeSeconds));
+            HandshakeTimeout = TimeSpan.FromSeconds(Math.Max(1, options.HandshakeTimeoutSeconds));
+            ConnectTimeout = TimeSpan.FromSeconds(Math.Max(1, options.ConnectTimeoutSeconds));
             _lifetimeCancellation = CancellationTokenSource.CreateLinkedTokenSource(lifetimeToken);
             _authenticationTimer = new Timer(
                 OnAuthenticationTimeout,
                 null,
-                OperationTimeout,
+                HandshakeTimeout,
                 Timeout.InfiniteTimeSpan);
-            _disconnectTimer = new Timer(OnDisconnectTimer, null, 2000, 2000);
         }
 
-        public virtual async Task<BlockData> ReadBlock()
+        internal void SetUnregisteredId(int id)
         {
-            try
+            if (id <= 0)
             {
-                var readTask = ReadInternal();
-                if (!Initialized)
-                {
-                    return await readTask.WaitAsync(SharkClient.OperationTimeout, LifetimeToken);
-                }
+                throw new ArgumentOutOfRangeException(nameof(id), "Client ID must be strictly positive.");
+            }
 
-                return await readTask.WaitAsync(LifetimeToken);
-            }
-            catch (TimeoutException ex)
-            {
-                Logger.LogWarning("Shark authentication timed out after {Timeout} for {Id}", SharkClient.OperationTimeout, Id);
-                AbortConnection();
-                throw new SharkException($"Shark authentication timed out after {SharkClient.OperationTimeout}", ex);
-            }
-            catch (OperationCanceledException ex) when (_lifetimeCancellation.IsCancellationRequested)
-            {
-                throw new SharkException("Shark connection was closed", ex);
-            }
-            catch
-            {
-                AbortConnection();
-                throw;
-            }
+            Id = id;
         }
 
-        private async Task<BlockData> ReadInternal()
+        protected void SetCloseErrorCode(long errorCode)
         {
-            var block = await ReadHeader();
-            if (block.IsValid)
-            {
-                block.Data = await ReadData(block.Length);
-            }
-            block.Check();
-            if (Logger.IsEnabled(LogLevel.Debug))
-            {
-                Logger.LogDebug("Receive {Block}", block);
-            }
-            return block;
+            Interlocked.CompareExchange(ref _closeErrorCode, errorCode, MuxErrorCodes.NoError);
         }
 
-        public virtual async Task WriteBlock(BlockData block)
+        internal void RequestServerShutdown()
         {
-            try
-            {
-                await WriteInternal(block).WaitAsync(SharkClient.OperationTimeout, LifetimeToken);
-            }
-            catch (TimeoutException ex)
-            {
-                Logger.LogWarning("Shark write timed out after {Timeout} for {Id}", SharkClient.OperationTimeout, Id);
-                AbortConnection();
-                throw new SharkException($"Shark write timed out after {SharkClient.OperationTimeout}", ex);
-            }
-            catch (OperationCanceledException ex) when (_lifetimeCancellation.IsCancellationRequested)
-            {
-                throw new SharkException("Shark connection was closed", ex);
-            }
-            catch
-            {
-                AbortConnection();
-                throw;
-            }
+            SetCloseErrorCode(MuxErrorCodes.ServerShutdown);
+            AbortConnection();
         }
 
-        private async Task WriteInternal(BlockData block)
+        protected int SelectNegotiatedSessionId(int requestedId)
         {
-            await _writeSemaphore.WaitAsync(LifetimeToken);
-            try
+            // Read-only pre-authentication check: NEVER mutates SharkServer.Clients before mutual auth completes!
+            if (requestedId <= 0 || requestedId == Id)
             {
-                var header = block.GenerateHeader().ToArray();
-                await WriteAsync(header);
-                if (block.Data.Length > 0)
-                {
-                    await WriteAsync(block.Data);
-                }
-                await FlushAsync();
-                if (Logger.IsEnabled(LogLevel.Debug))
-                {
-                    Logger.LogDebug("Write {Block}", block);
-                }
+                return Id;
             }
-            finally
-            {
-                _writeSemaphore.Release();
-            }
-        }
 
-        public void EncryptBlock(ref BlockData block)
-        {
-            lock (_cipherSync)
+            if (Server is SharkServer sharkServer && !sharkServer.IsClientIdInUse(requestedId, this))
             {
-                var cipher = Cipher;
-                if (cipher != null)
-                {
-                    var result = new byte[cipher.GetCiphertextLength(block.Data.Length)];
-                    int written = cipher.Encrypt(block.Data.Span, result);
-                    block.Data = result.AsMemory(0, written);
-                }
+                return requestedId;
             }
-        }
 
-        public void EncryptBlock(ref BlockData block, ReadOnlySpan<byte> plaintext)
-        {
-            lock (_cipherSync)
-            {
-                var cipher = Cipher;
-                if (cipher == null)
-                {
-                    block.Data = plaintext.ToArray();
-                    return;
-                }
-                var result = new byte[cipher.GetCiphertextLength(plaintext.Length)];
-                int written = cipher.Encrypt(plaintext, result);
-                block.Data = result.AsMemory(0, written);
-            }
-        }
-
-        public void DecryptBlock(ref BlockData block)
-        {
-            if (block.IsValid)
-            {
-                lock (_cipherSync)
-                {
-                    var cipher = Cipher;
-                    if (cipher != null)
-                    {
-                        var result = new byte[cipher.GetMaxPlaintextLength(block.Data.Length)];
-                        int written = cipher.Decrypt(block.Data.Span, result);
-                        block.Data = result.AsMemory(0, written);
-                    }
-                }
-            }
-        }
-
-        public void DecryptBlock(ref BlockData block, ReadOnlySpan<byte> ciphertext)
-        {
-            if (block.IsValid)
-            {
-                lock (_cipherSync)
-                {
-                    var cipher = Cipher;
-                    if (cipher == null)
-                    {
-                        block.Data = ciphertext.ToArray();
-                        return;
-                    }
-                    var result = new byte[cipher.GetMaxPlaintextLength(ciphertext.Length)];
-                    int written = cipher.Decrypt(ciphertext, result);
-                    block.Data = result.AsMemory(0, written);
-                }
-            }
+            return Id;
         }
 
         public int ChangeId(int id)
         {
+            if (id <= 0)
+            {
+                throw new SharkException($"Client id must be strictly positive (got {id}).");
+            }
+
             var oldId = Id;
             if (id == oldId)
             {
@@ -237,235 +139,13 @@ namespace Shark.Server.Net
             return oldId;
         }
 
-        private async Task<BlockData> ReadHeader()
+        protected void MarkAuthenticated()
         {
-            var header = new byte[BlockData.HEADER_SIZE];
-            var totalRead = 0;
-
-            while (totalRead < header.Length)
-            {
-                var read = await ReadAsync(new Memory<byte>(header, totalRead, header.Length - totalRead));
-                if (read == 0)
-                {
-                    throw new SharkException("Shark connection closed while reading a block header");
-                }
-                totalRead += read;
-            }
-
-            if (!BlockData.TryParseHeader(header, out var block))
-            {
-                throw new SharkException("Parse block failed, header is invalid or exceeds the maximum block length");
-            }
-            return block;
-        }
-
-        private async Task<byte[]> ReadData(int length)
-        {
-            if (length == 0)
-            {
-                return [];
-            }
-            if (length < 0 || length > SharkDefaults.MaximumBlockLength)
-            {
-                throw new SharkException($"Block length {length} exceeds the allowed range");
-            }
-
-            var data = new byte[length];
-            var totalRead = 0;
-            while (totalRead < length)
-            {
-                var read = await ReadAsync(new Memory<byte>(data, totalRead, length - totalRead));
-                if (read == 0)
-                {
-                    throw new SharkException("Shark connection closed while reading block data");
-                }
-                totalRead += read;
-            }
-            return data;
-        }
-
-        public async Task Disconnect(List<int> ids)
-        {
-            var data = JsonSerializer.Serialize(ids);
-            var block = new BlockData
-            {
-                Id = 0,
-                Type = BlockType.DISCONNECT,
-                Data = Encoding.UTF8.GetBytes(data)
-            };
-            EncryptBlock(ref block);
-            if (Logger.IsEnabled(LogLevel.Debug))
-            {
-                Logger.LogDebug("Disconnect {Ids}", data);
-            }
-            await WriteBlock(block);
-        }
-
-        private void OnDisconnectTimer(object state)
-        {
-            if (!CanRead || Interlocked.Exchange(ref _disconnectCallbackRunning, 1) != 0)
+            if (Interlocked.Exchange(ref _authenticated, 1) != 0)
             {
                 return;
             }
 
-            TrackOperation(ProcessDisconnectQueue());
-        }
-
-        private async Task ProcessDisconnectQueue()
-        {
-            try
-            {
-                List<int> ids = [];
-                for (var i = 0; i < 256 && DisconnectQueue.TryDequeue(out var id); i++)
-                {
-                    ids.Add(id);
-                }
-
-                if (ids.Count > 0)
-                {
-                    await Disconnect(ids);
-                }
-            }
-            catch (Exception ex)
-            {
-                Logger.LogWarning(ex, "Failed to send disconnect notification; retiring shark client {Id}", Id);
-                AbortConnection();
-            }
-            finally
-            {
-                Volatile.Write(ref _disconnectCallbackRunning, 0);
-            }
-        }
-
-        public virtual Task<ISocketClient> ConnectTo(
-            int id,
-            IPAddress address,
-            int port,
-            RemoteType type = RemoteType.Tcp)
-        {
-            return ConnectToCore(id, new IPEndPoint(address, port), type, LifetimeToken);
-        }
-
-        public virtual async Task<ISocketClient> ConnectTo(
-            int id,
-            string address,
-            int port,
-            RemoteType type = RemoteType.Tcp)
-        {
-            using var operationCancellation = CancellationTokenSource.CreateLinkedTokenSource(LifetimeToken);
-            operationCancellation.CancelAfter(SharkClient.OperationTimeout);
-            var token = operationCancellation.Token;
-
-            if (type == RemoteType.Udp)
-            {
-                return await ConnectToCore(id, new IPEndPoint(IPAddress.Any, 0), type, token);
-            }
-
-            if (IPAddress.TryParse(address, out var ip))
-            {
-                return await ConnectToCore(id, new IPEndPoint(ip, port), type, token);
-            }
-
-            var addressList = await Dns.GetHostAddressesAsync(address, token);
-            Exception lastError = null;
-            foreach (var resolvedAddress in addressList)
-            {
-                try
-                {
-                    return await ConnectToCore(id, new IPEndPoint(resolvedAddress, port), type, token);
-                }
-                catch (OperationCanceledException) when (token.IsCancellationRequested)
-                {
-                    throw;
-                }
-                catch (Exception ex)
-                {
-                    lastError = ex;
-                    Logger.LogWarning(ex, "Failed to connect to address {Address}; trying next", resolvedAddress);
-                }
-            }
-
-            throw new SharkException($"Address {address}:{port}/{type} cannot connect", lastError);
-        }
-
-        public Task<ISocketClient> ConnectTo(
-            int id,
-            IPEndPoint endPoint,
-            RemoteType type = RemoteType.Tcp)
-        {
-            return ConnectToCore(id, endPoint, type, LifetimeToken);
-        }
-
-        protected abstract Task<ISocketClient> ConnectToCore(
-            int id,
-            IPEndPoint endPoint,
-            RemoteType type,
-            CancellationToken token);
-
-        public void RemoveRemoteClient(int id)
-        {
-            _remoteClients.TryRemove(id, out _);
-        }
-
-        protected bool TryAddRemoteClient(ISocketClient client)
-        {
-            return client != null && _remoteClients.TryAdd(client.Id, client);
-        }
-
-        public async Task Auth()
-        {
-            var block = await ReadBlock();
-            if (block.Type == BlockType.HAND_SHAKE)
-            {
-                var response = Authenticator.ValidateChallenge(block.Data.Span);
-                if (block.Id != 0)
-                {
-                    ChangeId(block.Id);
-                }
-
-                block = new BlockData
-                {
-                    Id = Id,
-                    Type = BlockType.HAND_SHAKE,
-                    Data = response
-                };
-                await WriteBlock(block);
-
-                block = await ReadBlock();
-                if (block.Type != BlockType.HAND_SHAKE_RESPONSE)
-                {
-                    throw new AuthenticationException("Handshake response block is invalid");
-                }
-                ConfigureCipher(Authenticator.DecodePassword(block.Data.Span));
-                MarkAuthenticated();
-                return;
-            }
-
-            if (block.Type == BlockType.FAST_CONNECT)
-            {
-                var (id, challenge, password, encryptedData) = FastConnectUtils.ParseFactConnectData(block.Data);
-                ConfigureCipher(Authenticator.DecodePassword(password.Span));
-                DecryptBlock(ref block, encryptedData.Span);
-
-                if (id != 0)
-                {
-                    ChangeId(id);
-                }
-
-                MarkAuthenticated();
-                TrackOperation(this.ProcessConnect(
-                    block,
-                    true,
-                    Authenticator.ValidateChallenge(challenge.Span)));
-                return;
-            }
-
-            throw new AuthenticationException($"Unexpected authentication block type {block.Type}");
-        }
-
-        private void MarkAuthenticated()
-        {
-            Volatile.Write(ref _authenticated, 1);
             try
             {
                 _authenticationTimer.Change(Timeout.Infinite, Timeout.Infinite);
@@ -473,9 +153,189 @@ namespace Shark.Server.Net
             catch (ObjectDisposedException)
             {
             }
+
+            if (UseBlockFraming && CanRead)
+            {
+                TrackOperation(RunDisconnectWriterAsync());
+            }
         }
 
-        private void OnAuthenticationTimeout(object state)
+        private async Task RunDisconnectWriterAsync()
+        {
+            var ids = new List<int>(64);
+            try
+            {
+                var reader = _disconnectChannel.Reader;
+                while (await reader.WaitToReadAsync(LifetimeToken).ConfigureAwait(false))
+                {
+                    ids.Clear();
+                    while (ids.Count < 256 && reader.TryRead(out var id))
+                    {
+                        ids.Add(id);
+                    }
+
+                    if (ids.Count > 0 && CanRead)
+                    {
+                        await SendDisconnectAsync(ids, LifetimeToken).ConfigureAwait(false);
+                    }
+                }
+            }
+            catch (OperationCanceledException) when (LifetimeToken.IsCancellationRequested)
+            {
+            }
+            catch (Exception ex)
+            {
+                if (CanRead)
+                {
+                    Logger.LogWarning(ex, "Failed to send disconnect notification; retiring shark client {Id}", Id);
+                    AbortConnection();
+                }
+            }
+        }
+
+        private async Task SendDisconnectAsync(List<int> ids, CancellationToken cancellationToken)
+        {
+            byte[] payload = JsonSerializer.SerializeToUtf8Bytes(ids);
+            var block = new BlockData
+            {
+                Id = 0,
+                Type = BlockType.DISCONNECT,
+                Data = payload
+            };
+
+            if (Logger.IsEnabled(LogLevel.Debug))
+            {
+                Logger.LogDebug("Send DISCONNECT for {Count} stream(s) on client {Id}", ids.Count, Id);
+            }
+
+            await WriteBlockAsync(block, cancellationToken).ConfigureAwait(false);
+        }
+
+        public void RemoveRemoteClient(int id)
+        {
+            bool removed = _remoteClients.TryRemove(id, out _);
+            if (removed && UseBlockFraming && Initialized && CanRead)
+            {
+                _disconnectChannel.Writer.TryWrite(id);
+            }
+        }
+
+        internal bool TryRemoveRemoteClientSilent(int id, out ISocketClient? removed)
+        {
+            return _remoteClients.TryRemove(id, out removed);
+        }
+
+        internal void EnqueueDisconnectNotification(int id)
+        {
+            if (UseBlockFraming && Initialized && CanRead)
+            {
+                _disconnectChannel.Writer.TryWrite(id);
+            }
+        }
+
+        protected bool TryAddRemoteClient(ISocketClient client)
+        {
+            return client is not null && _remoteClients.TryAdd(client.Id, client);
+        }
+
+        public virtual Task<ISocketClient> ConnectToAsync(
+            int id,
+            IPAddress address,
+            int port,
+            RemoteType type = RemoteType.Tcp,
+            CancellationToken cancellationToken = default)
+        {
+            ArgumentNullException.ThrowIfNull(address);
+            return ConnectToAsync(id, new IPEndPoint(address, port), type, cancellationToken);
+        }
+
+        public virtual async Task<ISocketClient> ConnectToAsync(
+            int id,
+            string address,
+            int port,
+            RemoteType type = RemoteType.Tcp,
+            CancellationToken cancellationToken = default)
+        {
+            if (port < 0 || port > ushort.MaxValue)
+            {
+                throw new SharkException($"Target port {port} is out of valid range.");
+            }
+
+            var target = new HostData
+            {
+                Address = address ?? string.Empty,
+                Port = (ushort)port,
+                Type = type
+            };
+            target.Validate();
+
+            using var linkedCts = cancellationToken.CanBeCanceled
+                ? CancellationTokenSource.CreateLinkedTokenSource(LifetimeToken, cancellationToken)
+                : null;
+            CancellationToken effectiveToken = linkedCts?.Token ?? LifetimeToken;
+
+            return await ConnectToHostCoreAsync(id, target, effectiveToken).ConfigureAwait(false);
+        }
+
+        public virtual async Task<ISocketClient> ConnectToAsync(
+            int id,
+            IPEndPoint endPoint,
+            RemoteType type = RemoteType.Tcp,
+            CancellationToken cancellationToken = default)
+        {
+            ArgumentNullException.ThrowIfNull(endPoint);
+            if (type == RemoteType.Tcp && (endPoint.Port <= 0 || endPoint.Port > ushort.MaxValue))
+            {
+                throw new SharkException($"Target TCP port {endPoint.Port} must be between 1 and 65535.");
+            }
+
+            using var linkedCts = cancellationToken.CanBeCanceled
+                ? CancellationTokenSource.CreateLinkedTokenSource(LifetimeToken, cancellationToken)
+                : null;
+            CancellationToken effectiveToken = linkedCts?.Token ?? LifetimeToken;
+
+            return await ConnectToEndPointCoreAsync(id, endPoint, type, effectiveToken).ConfigureAwait(false);
+        }
+
+        protected abstract Task<ISocketClient> ConnectToHostCoreAsync(
+            int id,
+            HostData target,
+            CancellationToken cancellationToken);
+
+        protected abstract Task<ISocketClient> ConnectToEndPointCoreAsync(
+            int id,
+            IPEndPoint endPoint,
+            RemoteType type,
+            CancellationToken cancellationToken);
+
+        public abstract Task AuthAsync(CancellationToken cancellationToken = default);
+        public abstract Task<BlockData?> ReadBlockAsync(CancellationToken cancellationToken = default);
+        public abstract Task WriteBlockAsync(BlockData block, CancellationToken cancellationToken = default);
+
+        public virtual Task<BlockData> FastConnectAsync(
+            int id,
+            HostData hostData,
+            CancellationToken cancellationToken = default)
+        {
+            throw new NotSupportedException("Shark.Server does not initiate outbound FastConnectAsync requests.");
+        }
+
+        public virtual Task ProxyToAsync(int id, HostData hostData, CancellationToken cancellationToken = default)
+        {
+            throw new NotSupportedException("Shark.Server does not initiate outbound ProxyToAsync requests.");
+        }
+
+        public virtual Task SendHalfCloseAsync(int id, CancellationToken cancellationToken = default)
+        {
+            var block = new BlockData
+            {
+                Id = id,
+                Type = BlockType.HALF_CLOSE
+            };
+            return WriteBlockAsync(block, cancellationToken);
+        }
+
+        private void OnAuthenticationTimeout(object? state)
         {
             if (Initialized || Disposed)
             {
@@ -484,18 +344,20 @@ namespace Shark.Server.Net
 
             Logger.LogWarning(
                 "Shark authentication did not complete within {Timeout} for {Id}",
-                SharkClient.OperationTimeout,
+                HandshakeTimeout,
                 Id);
+            SetCloseErrorCode(MuxErrorCodes.AuthFailed);
             AbortConnection();
         }
 
-        internal void AbortConnection()
+        internal virtual void AbortConnection()
         {
             if (Interlocked.Exchange(ref _transportAborted, 1) != 0)
             {
                 return;
             }
 
+            _disconnectChannel.Writer.TryComplete();
             try
             {
                 _lifetimeCancellation.Cancel();
@@ -505,9 +367,11 @@ namespace Shark.Server.Net
             }
         }
 
+        internal virtual ValueTask CloseTransportAsync() => ValueTask.CompletedTask;
+
         internal void TrackOperation(Task operation)
         {
-            if (operation == null)
+            if (operation is null)
             {
                 return;
             }
@@ -521,13 +385,16 @@ namespace Shark.Server.Net
         {
             try
             {
-                await operation;
+                await operation.ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) when (!CanRead)
+            {
             }
             catch (Exception ex)
             {
                 if (CanRead)
                 {
-                    Logger.LogError(ex, "Shark operation {OperationId} failed", operationId);
+                    Logger.LogError(ex, "Shark operation {OperationId} failed on client {Id}", operationId, Id);
                 }
             }
             finally
@@ -548,13 +415,14 @@ namespace Shark.Server.Net
 
                 try
                 {
-                    await Task.WhenAll(activeOperations).WaitAsync(SharkClient.OperationTimeout);
+                    await Task.WhenAll(activeOperations).WaitAsync(OperationTimeout).ConfigureAwait(false);
                 }
                 catch (TimeoutException)
                 {
                     Logger.LogWarning(
-                        "Timed out waiting for {Count} shark operations to finish",
-                        activeOperations.Length);
+                        "Timed out waiting for {Count} shark operations to finish on client {Id}",
+                        activeOperations.Length,
+                        Id);
                     return;
                 }
                 catch (Exception)
@@ -575,7 +443,6 @@ namespace Shark.Server.Net
             {
                 AbortConnection();
                 _authenticationTimer.Dispose();
-                _disconnectTimer.Dispose();
 
                 foreach (var remoteClient in _remoteClients.Values.ToArray())
                 {
@@ -590,8 +457,7 @@ namespace Shark.Server.Net
                 }
                 _remoteClients.Clear();
 
-                Authenticator.Dispose();
-                Cipher.Dispose();
+                // NEVER dispose singleton Authenticator or IKeyMaterialDeriver here!
                 _lifetimeCancellation.Dispose();
                 Server.RemoveClient(this);
             }
@@ -602,26 +468,10 @@ namespace Shark.Server.Net
             Dispose(true);
             GC.SuppressFinalize(this);
         }
-
-        ~SharkClient()
-        {
-            Dispose(false);
-        }
         #endregion
 
-        public abstract ValueTask<int> ReadAsync(Memory<byte> buffer);
-        public abstract ValueTask WriteAsync(ReadOnlyMemory<byte> buffer);
-        public abstract Task FlushAsync();
-        public abstract void ConfigureCipher(ReadOnlySpan<byte> password);
-
-        public Task<BlockData> FastConnect(int id, HostData hostData)
-        {
-            throw new NotImplementedException();
-        }
-
-        public Task ProxyTo(int id, HostData hostData)
-        {
-            throw new NotImplementedException();
-        }
+        public abstract ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default);
+        public abstract ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, CancellationToken cancellationToken = default);
+        public abstract Task FlushAsync(CancellationToken cancellationToken = default);
     }
 }

@@ -2,7 +2,13 @@
   <PropertyGroup>
     <OutputType>Exe</OutputType>
     <AssemblyName>shark</AssemblyName>
+    <Nullable>enable</Nullable>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
   </PropertyGroup>
+
+  <ItemGroup>
+    <InternalsVisibleTo Include="Shark.Tests" />
+  </ItemGroup>
 
   <ItemGroup>
     <ProjectReference Include="..\Shark.Commons\Shark.Commons.csproj" />
@@ -13,6 +19,5 @@
     <PackageReference Include="Mono.Options" />
     <PackageReference Include="Microsoft.Extensions.Hosting" />
     <PackageReference Include="Microsoft.Extensions.Logging.Console" />
-    <PackageReference Include="NetEscapades.Configuration.Yaml" />
   </ItemGroup>
 </Project>

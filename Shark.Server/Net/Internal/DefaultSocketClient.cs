@@ -1,65 +1,146 @@
-using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
 using Shark.Net;
 using System;
-using System.Net;
+using System.IO;
 using System.Net.Sockets;
 using System.Threading;
 using System.Threading.Tasks;
 
 namespace Shark.Server.Net.Internal
 {
-    internal class DefaultSocketClient : ISocketClient
+    internal sealed class DefaultSocketClient : ISocketClient
     {
         private readonly CancellationTokenSource _lifetimeCancellation;
-        private readonly Lock _syncRoot = new();
-        private TcpClient _tcp;
-        private NetworkStream _stream;
+        private readonly Socket _socket;
+        private int _disposeState;
+        private int _sendShutdown;
 
-        public event Action<ISocketClient> RemoteDisconnected;
+        public event Action<ISocketClient>? RemoteDisconnected;
         public int Id { get; }
-        public bool Disposed { get; private set; }
+        public bool Disposed => Volatile.Read(ref _disposeState) != 0;
         public ILogger Logger { get; }
         public IServiceProvider ServiceProvider { get; }
 
         public DefaultSocketClient(
             int id,
-            TcpClient tcp,
+            Socket socket,
             IServiceProvider serviceProvider,
             ILogger<DefaultSocketClient> logger,
-            CancellationToken lifetimeToken
-            )
+            CancellationToken lifetimeToken)
         {
-            _tcp = tcp;
-            _stream = _tcp.GetStream();
+            ArgumentNullException.ThrowIfNull(socket);
+            ArgumentNullException.ThrowIfNull(serviceProvider);
+            ArgumentNullException.ThrowIfNull(logger);
+
+            _socket = socket;
             Id = id;
             Logger = logger;
             ServiceProvider = serviceProvider;
             _lifetimeCancellation = CancellationTokenSource.CreateLinkedTokenSource(lifetimeToken);
         }
 
-        public Task FlushAsync()
+        public Task FlushAsync(CancellationToken cancellationToken = default)
         {
-            return _stream.FlushAsync(_lifetimeCancellation.Token);
+            cancellationToken.ThrowIfCancellationRequested();
+            return Task.CompletedTask;
         }
 
-        public async ValueTask<int> ReadAsync(Memory<byte> buffer)
+        public async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
         {
-            var read = await _stream.ReadAsync(buffer, _lifetimeCancellation.Token);
-            if (read == 0)
+            ObjectDisposedException.ThrowIf(Disposed, this);
+
+            if (!cancellationToken.CanBeCanceled)
             {
-                CloseConnection();
+                int read = await _socket.ReceiveAsync(buffer, SocketFlags.None, _lifetimeCancellation.Token)
+                    .ConfigureAwait(false);
+                if (read == 0)
+                {
+                    OnRemoteReadEof();
+                }
+                return read;
             }
-            return read;
+
+            using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(
+                _lifetimeCancellation.Token,
+                cancellationToken);
+            int bytesRead = await _socket.ReceiveAsync(buffer, SocketFlags.None, linkedCts.Token)
+                .ConfigureAwait(false);
+            if (bytesRead == 0)
+            {
+                OnRemoteReadEof();
+            }
+            return bytesRead;
         }
 
-        public ValueTask WriteAsync(ReadOnlyMemory<byte> buffer)
+        public async ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, CancellationToken cancellationToken = default)
         {
-            return _stream.WriteAsync(buffer, _lifetimeCancellation.Token);
+            ObjectDisposedException.ThrowIf(Disposed, this);
+            if (buffer.IsEmpty)
+            {
+                return;
+            }
+
+            if (!cancellationToken.CanBeCanceled)
+            {
+                await SendAllAsync(buffer, _lifetimeCancellation.Token).ConfigureAwait(false);
+                return;
+            }
+
+            using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(
+                _lifetimeCancellation.Token,
+                cancellationToken);
+            await SendAllAsync(buffer, linkedCts.Token).ConfigureAwait(false);
         }
 
-        private void CloseConnection()
+        public void ShutdownSend()
         {
+            if (Disposed || Interlocked.Exchange(ref _sendShutdown, 1) != 0)
+            {
+                return;
+            }
+
+            try
+            {
+                _socket.Shutdown(SocketShutdown.Send);
+            }
+            catch (ObjectDisposedException)
+            {
+            }
+            catch (SocketException)
+            {
+            }
+        }
+
+        private async ValueTask SendAllAsync(ReadOnlyMemory<byte> buffer, CancellationToken token)
+        {
+            while (!buffer.IsEmpty)
+            {
+                int sent = await _socket.SendAsync(buffer, SocketFlags.None, token).ConfigureAwait(false);
+                if (sent == 0)
+                {
+                    throw new IOException($"Remote TCP socket {Id} closed while writing.");
+                }
+                buffer = buffer[sent..];
+            }
+        }
+
+        private void OnRemoteReadEof()
+        {
+            // Do NOT cancel _lifetimeCancellation here so TCP write-side half-close remains functional.
+            if (Logger.IsEnabled(LogLevel.Debug))
+            {
+                Logger.LogDebug("Remote TCP socket {Id} signaled read EOF", Id);
+            }
+            RemoteDisconnected?.Invoke(this);
+        }
+
+        public void Dispose()
+        {
+            if (Interlocked.Exchange(ref _disposeState, 1) != 0)
+            {
+                return;
+            }
+
             try
             {
                 _lifetimeCancellation.Cancel();
@@ -68,100 +149,17 @@ namespace Shark.Server.Net.Internal
             {
             }
 
-            if (Logger.IsEnabled(LogLevel.Information))
-            {
-                Logger.LogInformation("Socket no data to read, closed {Id}", Id);
-            }
-            RemoteDisconnected?.Invoke(this);
-        }
-
-        public static async Task<ISocketClient> ConnectTo(
-            int id,
-            IServiceProvider serviceProvider,
-            IPEndPoint endPoint,
-            TimeSpan timeout,
-            CancellationToken connectToken,
-            CancellationToken lifetimeToken)
-        {
-            var tcp = new TcpClient(AddressFamily.InterNetworkV6);
-            tcp.Client.DualMode = true;
-            using var operationCancellation = CancellationTokenSource.CreateLinkedTokenSource(
-                connectToken,
-                lifetimeToken);
-            operationCancellation.CancelAfter(timeout);
-
             try
             {
-                await tcp.ConnectAsync(endPoint.Address, endPoint.Port, operationCancellation.Token);
+                _socket.Shutdown(SocketShutdown.Both);
             }
-            catch (OperationCanceledException ex) when (!lifetimeToken.IsCancellationRequested)
+            catch (Exception)
             {
-                tcp.Dispose();
-                throw new SharkException($"Connecting to {endPoint} timed out after {timeout}", ex);
-            }
-            catch
-            {
-                tcp.Dispose();
-                throw;
             }
 
-            return ActivatorUtilities.CreateInstance<DefaultSocketClient>(
-                serviceProvider,
-                id,
-                tcp,
-                lifetimeToken);
+            _socket.Dispose();
+            _lifetimeCancellation.Dispose();
+            RemoteDisconnected = null;
         }
-
-        #region IDisposable Support
-        protected virtual void Dispose(bool disposing)
-        {
-            lock (_syncRoot)
-            {
-                if (Disposed)
-                {
-                    return;
-                }
-
-                if (disposing)
-                {
-                    try
-                    {
-                        _lifetimeCancellation.Cancel();
-                    }
-                    catch (ObjectDisposedException)
-                    {
-                    }
-
-                    try
-                    {
-                        _tcp.Client.Shutdown(SocketShutdown.Both);
-                    }
-                    catch (Exception)
-                    {
-                    }
-
-                    _stream?.Dispose();
-                    _tcp?.Dispose();
-                    _lifetimeCancellation.Dispose();
-                    RemoteDisconnected = null;
-                    _stream = null;
-                    _tcp = null;
-                }
-
-                Disposed = true;
-            }
-        }
-
-        ~DefaultSocketClient()
-        {
-            Dispose(false);
-        }
-
-        public void Dispose()
-        {
-            Dispose(true);
-            GC.SuppressFinalize(this);
-        }
-        #endregion
     }
 }

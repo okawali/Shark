@@ -9,11 +9,26 @@ namespace Shark.Client.Proxy.Socks5
 {
     public class Socks5Response
     {
+        private static readonly SocksRemote ZeroIpv4Remote = new()
+        {
+            AddressType = SocksAddressType.IPV4,
+            Address = "0.0.0.0",
+            Port = 0
+        };
+
         public byte Version { private set; get; } = Socks.VERSION;
         public byte Response { private set; get; }
         public byte RSV { private set; get; } = 0x00;
-        public SocksRemote Remote { private set; get; }
+        public SocksRemote Remote { private set; get; } = ZeroIpv4Remote;
 
+        /// <summary>
+        /// Creates a standard 10-byte RFC 1928 reply bound to <c>0.0.0.0:0</c> (<c>ATYP = IPV4</c>),
+        /// avoiding any local DNS resolution (zero DNS leaks, zero blocking, 100% RFC 1928 compliant).
+        /// </summary>
+        public static byte[] CreateReplyBytes(byte response)
+        {
+            return [Socks.VERSION, response, 0x00, SocksAddressType.IPV4, 0, 0, 0, 0, 0, 0];
+        }
 
         public byte[] ToBytes()
         {
@@ -27,33 +42,43 @@ namespace Shark.Client.Proxy.Socks5
             return result;
         }
 
-        public static Socks5Response FromRequest(Socks5Request request, byte response, bool resolveRemote)
+        /// <summary>
+        /// Always returns an RFC 1928 reply with <c>BND.ADDR = 0.0.0.0</c>, <c>BND.PORT = 0</c> (<c>ATYP = IPV4</c>).
+        /// </summary>
+        public static Socks5Response FromRequest(Socks5Request? request, byte response, bool _ = false)
         {
-            var resp = new Socks5Response
+            return new Socks5Response
             {
-                Version = request.Version,
+                Version = request?.Version ?? Socks.VERSION,
                 Response = response,
-                RSV = request.RSV,
-                Remote =  resolveRemote? request.Remote.Resolve() : request.Remote
+                RSV = 0x00,
+                Remote = ZeroIpv4Remote
             };
-            return resp;
         }
 
-        public static Socks5Response FromRequest(Socks5Request request, IPEndPoint bindedEndPoint)
+        public static Socks5Response FromRequest(Socks5Request request, IPEndPoint boundEndPoint)
         {
-            var resp = new Socks5Response
+            ArgumentNullException.ThrowIfNull(request);
+            ArgumentNullException.ThrowIfNull(boundEndPoint);
+
+            var address = boundEndPoint.Address.IsIPv4MappedToIPv6
+                ? boundEndPoint.Address.MapToIPv4()
+                : boundEndPoint.Address;
+
+            return new Socks5Response
             {
                 Version = request.Version,
                 Response = SocksResponse.SUCCESS,
-                RSV = request.RSV,
-                Remote = new SocksRemote()
+                RSV = 0x00,
+                Remote = new SocksRemote
                 {
-                    AddressType = bindedEndPoint.AddressFamily == AddressFamily.InterNetworkV6 ? SocksAddressType.IPV6 : SocksAddressType.IPV4,
-                    Address = AddressUtils.GetValidLocalIpAddress(bindedEndPoint),
-                    Port = (ushort)bindedEndPoint.Port,
+                    AddressType = address.AddressFamily == AddressFamily.InterNetworkV6
+                        ? SocksAddressType.IPV6
+                        : SocksAddressType.IPV4,
+                    Address = AddressUtils.GetValidLocalIpAddress(boundEndPoint),
+                    Port = (ushort)boundEndPoint.Port
                 }
             };
-            return resp;
         }
     }
 }

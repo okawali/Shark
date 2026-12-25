@@ -1,25 +1,25 @@
 <Project Sdk="Microsoft.NET.Sdk">
 
   <PropertyGroup>
+    <Nullable>enable</Nullable>
     <AssemblyName>Shark.SimpleAuth</AssemblyName>
     <PackageId>Shark.SimpleAuth</PackageId>
-    <Description>Shark simple password auth plugin</Description>
+    <Description>Shark v9 Scrypt pre-shared-key authentication plugin</Description>
     <EnableDynamicLoading>true</EnableDynamicLoading>
   </PropertyGroup>
+
   <ItemGroup>
     <ProjectReference Include="..\Shark.Commons\Shark.Commons.csproj">
       <Private>false</Private>
       <ExcludeAssets>runtime</ExcludeAssets>
     </ProjectReference>
   </ItemGroup>
+
   <ItemGroup>
-    <PackageReference Include="Norgerman.Cryptography.Scrypt">
+    <PackageReference Include="Microsoft.Extensions.Configuration.Abstractions">
       <Private>false</Private>
       <ExcludeAssets>runtime</ExcludeAssets>
     </PackageReference>
-    <PackageReference Include="Microsoft.Extensions.Configuration">
-      <Private>false</Private>
-      <ExcludeAssets>runtime</ExcludeAssets>
-    </PackageReference>
+    <PackageReference Include="Norgerman.Cryptography.Scrypt" />
   </ItemGroup>
 </Project>

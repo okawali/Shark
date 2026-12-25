@@ -11,6 +11,8 @@ permissions:
 jobs:
   publish:
     runs-on: ubuntu-latest
+    env:
+      NUGET_AUTH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
     steps:
       - name: Checkout code
         uses: actions/checkout@v7
@@ -19,18 +21,13 @@ jobs:
         with:
           dotnet-version: '10.0.x'
           source-url: https://nuget.pkg.github.com/okawali/index.json
-        env:
-          NUGET_AUTH_TOKEN: ${{secrets.GITHUB_TOKEN}}
 
       - name: Create packages
         run: ./build/package.ps1
         shell: pwsh
 
       - name: Publish nuget packages
-        run: |
-          dotnet nuget push Shark.Client.Tool/bin/Release/*.nupkg --skip-duplicate
-          dotnet nuget push Shark.Server.Tool/bin/Release/*.nupkg --skip-duplicate
-          dotnet nuget push Shark.Commons/bin/Release/*.nupkg --skip-duplicate
+        run: dotnet nuget push artifacts/*.nupkg --skip-duplicate
 
       - name: Upload release assets
         shell: bash
@@ -38,6 +35,6 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           RELEASE_TAG: ${{ github.event.release.tag_name }}
         run: >
-          gh release upload "$RELEASE_TAG" ./*.zip
+          gh release upload "$RELEASE_TAG" artifacts/*.zip artifacts/*.nupkg
           --clobber
           --repo "$GITHUB_REPOSITORY"

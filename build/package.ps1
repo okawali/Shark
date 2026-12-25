@@ -1,50 +1,81 @@
-dotnet publish -c Release -r win-x64 Shark.Server
-dotnet publish -c Release -r osx-x64 Shark.Server
-dotnet publish -c Release -r linux-x64 Shark.Server
+#!/usr/bin/env pwsh
+Set-StrictMode -Version Latest
+$ErrorActionPreference = 'Stop'
 
-dotnet publish -c Release -r win-x64 Shark.Client
-dotnet publish -c Release -r osx-x64 Shark.Client
-dotnet publish -c Release -r linux-x64 Shark.Client
+function Invoke-DotNet {
+    param(
+        [Parameter(Mandatory = $true)]
+        [string[]]$Arguments
+    )
 
-dotnet publish -c Release Shark.SimpleAuth
+    Write-Host "dotnet $($Arguments -join ' ')"
+    & dotnet @Arguments
+    if ($LASTEXITCODE -ne 0) {
+        throw "dotnet $($Arguments -join ' ') failed with exit code $LASTEXITCODE"
+    }
+}
 
-dotnet pack -c Release Shark.Client.Tool
-dotnet pack -c Release Shark.Server.Tool
-dotnet pack -c Release Shark.Commons
+$repoRoot = Split-Path -Parent $PSScriptRoot
+$artifactsDir = Join-Path $repoRoot 'artifacts'
+$stagingDir = Join-Path $artifactsDir 'staging'
 
-Add-Type -A System.IO.Compression.FileSystem
+if (Test-Path $artifactsDir) {
+    Remove-Item -LiteralPath $artifactsDir -Recurse -Force
+}
 
-Remove-Item * -Include *.zip,*.nupkg
+New-Item -ItemType Directory -Path $artifactsDir -Force | Out-Null
+New-Item -ItemType Directory -Path $stagingDir -Force | Out-Null
 
-#plugin
-$inPath = Join-Path (Get-Item -Path "./").FullName 'Shark.SimpleAuth/bin/Release/net10.0/publish'
-$outPath = Join-Path (Get-Item -Path "./").FullName 'Shark.SimpleAuth.zip'
-[IO.Compression.ZipFile]::CreateFromDirectory($inPath, $outPath, [System.IO.Compression.CompressionLevel]::Optimal, $False)
+$rids = @('win-x64', 'osx-x64', 'osx-arm64', 'linux-x64', 'linux-arm64')
 
-#win-x64
-$inPath = Join-Path (Get-Item -Path "./").FullName 'Shark.Server/bin/Release/net10.0/win-x64/publish'
-$outPath = Join-Path (Get-Item -Path "./").FullName 'shark-server-win-x64.zip'
-[IO.Compression.ZipFile]::CreateFromDirectory($inPath, $outPath, [System.IO.Compression.CompressionLevel]::Optimal, $False)
+foreach ($rid in $rids) {
+    Invoke-DotNet @('publish', '-c', 'Release', '-r', $rid, (Join-Path $repoRoot 'Shark.Server'))
+    Invoke-DotNet @('publish', '-c', 'Release', '-r', $rid, (Join-Path $repoRoot 'Shark.Client'))
+}
 
-$inPath = Join-Path (Get-Item -Path "./").FullName 'Shark.Client/bin/Release/net10.0/win-x64/publish'
-$outPath = Join-Path (Get-Item -Path "./").FullName 'shark-win-x64.zip'
-[IO.Compression.ZipFile]::CreateFromDirectory($inPath, $outPath, [System.IO.Compression.CompressionLevel]::Optimal, $False)
+$plugins = @('Shark.SimpleAuth', 'Shark.Quic')
+foreach ($plugin in $plugins) {
+    $pluginStageDir = Join-Path $stagingDir $plugin
+    Invoke-DotNet @('publish', '-c', 'Release', '-o', $pluginStageDir, (Join-Path $repoRoot $plugin))
+}
 
-#osx-x64
-$inPath = Join-Path (Get-Item -Path "./").FullName 'Shark.Server/bin/Release/net10.0/osx-x64/publish'
-$outPath = Join-Path (Get-Item -Path "./").FullName 'shark-server-osx-x64.zip'
-[IO.Compression.ZipFile]::CreateFromDirectory($inPath, $outPath, [System.IO.Compression.CompressionLevel]::Optimal, $False)
+Invoke-DotNet @('pack', '-c', 'Release', '-o', $artifactsDir, (Join-Path $repoRoot 'Shark.Client.Tool'))
+Invoke-DotNet @('pack', '-c', 'Release', '-o', $artifactsDir, (Join-Path $repoRoot 'Shark.Server.Tool'))
+Invoke-DotNet @('pack', '-c', 'Release', '-o', $artifactsDir, (Join-Path $repoRoot 'Shark.Commons'))
 
-$inPath = Join-Path (Get-Item -Path "./").FullName 'Shark.Client/bin/Release/net10.0/osx-x64/publish'
-$outPath = Join-Path (Get-Item -Path "./").FullName 'shark-osx-x64.zip'
-[IO.Compression.ZipFile]::CreateFromDirectory($inPath, $outPath, [System.IO.Compression.CompressionLevel]::Optimal, $False)
+Add-Type -AssemblyName System.IO.Compression.FileSystem
 
+# Plugin archives include their top-level <PluginName>/ directory so extracting into plugins/ works directly.
+foreach ($plugin in $plugins) {
+    $pluginStageDir = Join-Path $stagingDir $plugin
+    $pluginOutPath = Join-Path $artifactsDir "$plugin.zip"
+    [System.IO.Compression.ZipFile]::CreateFromDirectory(
+        $pluginStageDir,
+        $pluginOutPath,
+        [System.IO.Compression.CompressionLevel]::Optimal,
+        $true
+    )
+}
 
-#linux-x64
-$inPath = Join-Path (Get-Item -Path "./").FullName 'Shark.Server/bin/Release/net10.0/linux-x64/publish'
-$outPath = Join-Path (Get-Item -Path "./").FullName 'shark-server-linux-x64.zip'
-[IO.Compression.ZipFile]::CreateFromDirectory($inPath, $outPath, [System.IO.Compression.CompressionLevel]::Optimal, $False)
+foreach ($rid in $rids) {
+    $serverPublishDir = Join-Path $repoRoot "Shark.Server/bin/Release/net10.0/$rid/publish"
+    $serverZipPath = Join-Path $artifactsDir "shark-server-$rid.zip"
+    [System.IO.Compression.ZipFile]::CreateFromDirectory(
+        $serverPublishDir,
+        $serverZipPath,
+        [System.IO.Compression.CompressionLevel]::Optimal,
+        $false
+    )
 
-$inPath = Join-Path (Get-Item -Path "./").FullName 'Shark.Client/bin/Release/net10.0/linux-x64/publish'
-$outPath = Join-Path (Get-Item -Path "./").FullName 'shark-linux-x64.zip'
-[IO.Compression.ZipFile]::CreateFromDirectory($inPath, $outPath, [System.IO.Compression.CompressionLevel]::Optimal, $False)
+    $clientPublishDir = Join-Path $repoRoot "Shark.Client/bin/Release/net10.0/$rid/publish"
+    $clientZipPath = Join-Path $artifactsDir "shark-$rid.zip"
+    [System.IO.Compression.ZipFile]::CreateFromDirectory(
+        $clientPublishDir,
+        $clientZipPath,
+        [System.IO.Compression.CompressionLevel]::Optimal,
+        $false
+    )
+}
+
+Remove-Item -LiteralPath $stagingDir -Recurse -Force
+Write-Host "Packaging complete. Artifacts written to $artifactsDir"

@@ -6,14 +6,30 @@ shark:
   host: 127.0.0.1
   port: 12306
   max: 0
+  # Built-in transport: tcp. Install the Shark.Quic plugin to enable transport: quic
+  transport: tcp
   auth: none
-  keygen: scrypt
-  crypto: aes-256-cbc
+  keygen: hkdf
+  crypto: aes-256-gcm
 
 client:
   host: 127.0.0.1
+  # Protocol: socks5 | http | mixed
+  # When protocol is mixed:
+  #   - Single port (e.g. port: 1080) binds 1080 (mixed), 1081 (socks5), and 1082 (http) sharing one tunnel pool.
+  #   - Array [mixed, socks5, http] (e.g. port: [1080, 1081, 8080]) binds custom ports (use ~ to skip a slot, e.g. [1080, ~, 8080]).
   port: 1080
-  protocol: Socks5
+  protocol: mixed
 
-privoxy:
-  supported: true
+# Optional Shark.Quic plugin settings (used when shark.transport is set to quic):
+# quic:
+#   # Server TLS certificate (.pfx/.p12 or .pem; omit to use an auto-generated ephemeral ECDSA P-256 certificate)
+#   certPath: ~
+#   # Optional separate PEM private key file (when certPath is a PEM certificate without embedded key)
+#   keyPath: ~
+#   # Optional password for PKCS#12 (.pfx/.p12) or encrypted PEM private key
+#   certPassword: ~
+#   # Client TLS verification (optional; zero-config self-signed certificates are channel-bound into the Shark v9 mutual handshake)
+#   serverName: ~
+#   serverCertSha256: ~
+#   allowSelfSignedCert: true

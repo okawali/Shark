@@ -18,4 +18,21 @@ jobs:
         with:
           dotnet-version: '10.0.x'
 
-      - run: dotnet build
+      - name: Install libmsquic for QUIC transport tests
+        run: |
+          if ! dpkg -s libmsquic >/dev/null 2>&1; then
+            if ! apt-cache show libmsquic >/dev/null 2>&1; then
+              . /etc/os-release
+              wget -q "https://packages.microsoft.com/config/ubuntu/${VERSION_ID}/packages-microsoft-prod.deb" -O /tmp/packages-microsoft-prod.deb
+              sudo dpkg -i /tmp/packages-microsoft-prod.deb
+              rm -f /tmp/packages-microsoft-prod.deb
+            fi
+            sudo apt-get update
+            sudo apt-get install -y libmsquic
+          fi
+
+      - name: Build solution
+        run: dotnet build Shark.slnx -c Release
+
+      - name: Run tests
+        run: dotnet test Shark.slnx -c Release --no-build --verbosity normal

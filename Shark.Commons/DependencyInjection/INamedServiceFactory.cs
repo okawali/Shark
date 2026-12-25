@@ -1,8 +1,12 @@
+using System.Collections.Generic;
+
 namespace Shark.DependencyInjection
 {
     public interface INamedServiceFactory<TService>
         where TService : class
     {
-        TService GetService(string name);
+        string FallbackName { get; }
+        IReadOnlyCollection<string> RegisteredNames { get; }
+        TService GetService(string? name);
     }
 }

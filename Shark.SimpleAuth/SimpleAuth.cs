@@ -2,56 +2,55 @@ using Microsoft.Extensions.Configuration;
 using Norgerman.Cryptography.Scrypt;
 using Shark.Security.Authentication;
 using System;
+using System.Security.Cryptography;
 using System.Text;
 
 namespace Shark.SimpleAuth
 {
-    class SimpleAuthenticator(IConfiguration configuration) : IAuthenticator
+    public sealed class SimpleAuthenticator : IAuthenticator
     {
-        private readonly IConfiguration _configuration = configuration;
+        public const int ScryptCostN = 16_384;
+        public const int ScryptBlockSizeR = 8;
+        public const int ScryptParallelismP = 1;
+        public const int PreSharedKeyLength = 32;
+        private const string SaltPrefix = "shark-v9-simpleauth:";
 
-        public byte[] GenerateChallenge()
+        private readonly byte[] _psk;
+
+        public string Name => "simple";
+        public bool RequiresAuthentication => true;
+
+        public SimpleAuthenticator(IConfiguration configuration)
         {
-            return GenerateUserHash();
-        }
+            ArgumentNullException.ThrowIfNull(configuration);
 
-        public byte[] ValidateChallenge(ReadOnlySpan<byte> input)
-        {
-            var userHash = GenerateUserHash();
+            var user = configuration["simpleAuth:user"];
+            var password = configuration["simpleAuth:password"];
 
-            if (!input.SequenceEqual(userHash))
+            if (string.IsNullOrWhiteSpace(user) || string.IsNullOrEmpty(password))
             {
-                throw new AuthenticationException("Invalid challenge");
+                throw new InvalidOperationException(
+                    "SimpleAuthenticator requires non-empty 'simpleAuth:user' and 'simpleAuth:password' configuration values.");
             }
 
-            return [];
+            byte[] passwordBytes = Encoding.UTF8.GetBytes(password);
+            byte[] saltBytes = Encoding.UTF8.GetBytes(SaltPrefix + user);
+            try
+            {
+                _psk = ScryptUtil.Scrypt(
+                    passwordBytes,
+                    saltBytes,
+                    ScryptCostN,
+                    ScryptBlockSizeR,
+                    ScryptParallelismP,
+                    PreSharedKeyLength);
+            }
+            finally
+            {
+                CryptographicOperations.ZeroMemory(passwordBytes);
+            }
         }
 
-        public void ValidateChallengeResponse(ReadOnlySpan<byte> input)
-        {
-
-        }
-
-        public byte[] GenerateEncodedPassword()
-        {
-            return ScryptUtil.Scrypt(Guid.NewGuid().ToString(), Guid.NewGuid().ToByteArray(), 1024, 8, 8, 16);
-        }
-
-        public byte[] DecodePassword(ReadOnlySpan<byte> encoded)
-        {
-            return encoded.ToArray();
-        }
-
-        private byte[] GenerateUserHash()
-        {
-            var user = _configuration["simpleAuth:user"];
-            var password = _configuration["simpleAuth:password"];
-
-            return ScryptUtil.Scrypt(user, Encoding.UTF8.GetBytes(password), 1024, 8, 8, 16);
-        }
-
-        public void Dispose()
-        {
-        }
+        public ReadOnlyMemory<byte> GetPreSharedKey() => _psk;
     }
 }

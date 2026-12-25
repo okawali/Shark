@@ -6,30 +6,30 @@ using System.Text;
 
 namespace Shark.Data
 {
-    public class SocksRemoteType
+    public static class SocksRemoteType
     {
         public const byte IPV4 = 1;
         public const byte DOMAIN = 3;
         public const byte IPV6 = 4;
     }
 
-    // Use rfc-1928 Socks5 Address definition
-    public class SocksRemote : ICloneable
+    // RFC 1928 SOCKS5 address definition
+    public class SocksRemote : ICloneable, IEquatable<SocksRemote>
     {
         public const int IPv4HeaderSize = 7;
         public const int IPv6HeaderSize = 19;
 
         public byte AddressType { set; get; }
-        public string Address { set; get; }
+        public string Address { set; get; } = string.Empty;
         public ushort Port { set; get; }
 
         public static SocksRemote Parse(ReadOnlyMemory<byte> buffer, out ReadOnlyMemory<byte> left)
         {
             if (!TryParse(buffer, out var result, out left))
             {
-                throw new ArgumentException("The SOCKS address header is invalid or incomplete.", nameof(buffer));
+                throw new SharkException("The SOCKS address header is invalid or incomplete.");
             }
-            return result;
+            return result!;
         }
 
         public static bool TryGetHeaderLength(ReadOnlySpan<byte> buffer, out int length)
@@ -67,7 +67,7 @@ namespace Shark.Data
             return true;
         }
 
-        public static bool TryParse(ReadOnlyMemory<byte> buffer, out SocksRemote result, out ReadOnlyMemory<byte> left)
+        public static bool TryParse(ReadOnlyMemory<byte> buffer, out SocksRemote? result, out ReadOnlyMemory<byte> left)
         {
             result = null;
             left = buffer;
@@ -76,12 +76,18 @@ namespace Shark.Data
                 return false;
             }
 
+            byte addressType = buffer.Span[0];
+            if (!TryDecodeAddress(buffer[1..], addressType, out var address, out var other) || other.Length < 2)
+            {
+                return false;
+            }
+
             result = new SocksRemote
             {
-                AddressType = buffer.Span[0]
+                AddressType = addressType,
+                Address = address!,
+                Port = BinaryPrimitives.ReadUInt16BigEndian(other.Span)
             };
-            result.Address = DecodeAddress(buffer[1..], result.AddressType, out var other);
-            result.Port = BinaryPrimitives.ReadUInt16BigEndian(other.Span);
             left = other[2..];
             return true;
         }
@@ -95,10 +101,14 @@ namespace Shark.Data
                 case SocksRemoteType.IPV6:
                     return IPv6HeaderSize;
                 case SocksRemoteType.DOMAIN:
-                    int count = Encoding.ASCII.GetByteCount(Address);
+                    if (string.IsNullOrEmpty(Address))
+                    {
+                        throw new SharkException("A SOCKS domain must not be empty.");
+                    }
+                    int count = Encoding.UTF8.GetByteCount(Address);
                     if (count == 0 || count > byte.MaxValue)
                     {
-                        throw new ArgumentException("A SOCKS domain must contain between 1 and 255 bytes.", nameof(Address));
+                        throw new SharkException("A SOCKS domain must contain between 1 and 255 UTF-8 bytes.");
                     }
                     return count + 4;
                 default:
@@ -117,16 +127,20 @@ namespace Shark.Data
             destination[0] = AddressType;
             if (AddressType == SocksRemoteType.DOMAIN)
             {
-                destination[1] = (byte)(length - 4);
-                Encoding.ASCII.GetBytes(Address, destination.Slice(2, length - 4));
+                int domainByteLength = length - 4;
+                destination[1] = (byte)domainByteLength;
+                Encoding.UTF8.GetBytes(Address, destination.Slice(2, domainByteLength));
             }
             else
             {
-                var address = IPAddress.Parse(Address);
+                if (!IPAddress.TryParse(Address, out var address))
+                {
+                    throw new SharkException($"Invalid IP address '{Address}' for SOCKS address type {AddressType}.");
+                }
                 var family = AddressType == SocksRemoteType.IPV4 ? AddressFamily.InterNetwork : AddressFamily.InterNetworkV6;
                 if (address.AddressFamily != family || !address.TryWriteBytes(destination.Slice(1, length - 3), out _))
                 {
-                    throw new ArgumentException("The IP address does not match its SOCKS address type.");
+                    throw new SharkException("The IP address does not match its SOCKS address type.");
                 }
             }
             BinaryPrimitives.WriteUInt16BigEndian(destination.Slice(length - 2, 2), Port);
@@ -140,118 +154,133 @@ namespace Shark.Data
             return result;
         }
 
-        public SocksRemote Resolve(AddressFamily addressFamily = AddressFamily.InterNetwork)
-        {
-            if (AddressType != SocksRemoteType.DOMAIN)
-            {
-                return Clone();
-            }
-
-            var task = Dns.GetHostAddressesAsync(Address);
-            var newItem = new SocksRemote()
-            {
-                Port = Port
-            };
-
-            if (addressFamily == AddressFamily.InterNetworkV6)
-            {
-                newItem.AddressType = SocksRemoteType.IPV6;
-                newItem.Address = IPAddress.IPv6Any.ToString();
-            }
-            else
-            {
-                newItem.AddressType = SocksRemoteType.IPV4;
-                newItem.Address = IPAddress.Any.ToString();
-            }
-
-            try
-            {
-                task.Wait();
-                foreach (var address in task.Result)
-                {
-                    if (address.AddressFamily == addressFamily)
-                    {
-                        newItem.Address = address.ToString();
-                        break;
-                    }
-                }
-            }
-            catch
-            {
-                // eat the resolve error
-            }
-
-            return newItem;
-        }
-
         public override int GetHashCode()
         {
-            return Address.GetHashCode() ^ Port ^ AddressType;
+            return HashCode.Combine(
+                AddressType,
+                Port,
+                Address is null ? 0 : StringComparer.OrdinalIgnoreCase.GetHashCode(Address));
         }
 
-        public override bool Equals(object obj)
+        public override bool Equals(object? obj)
         {
-            if (obj is SocksRemote other)
+            return obj is SocksRemote other && Equals(other);
+        }
+
+        public bool Equals(SocksRemote? other)
+        {
+            if (ReferenceEquals(this, other))
             {
-                return Equals(other);
+                return true;
             }
-            return false;
-        }
-
-        public bool Equals(SocksRemote other)
-        {
-            return other.Address == Address && other.AddressType == AddressType && other.Port == Port;
+            if (other is null)
+            {
+                return false;
+            }
+            return AddressType == other.AddressType
+                && Port == other.Port
+                && StringComparer.OrdinalIgnoreCase.Equals(Address, other.Address);
         }
 
         public static byte[] EncodeAddress(string address, byte addressType)
         {
-            byte[] addressBytes = [];
             switch (addressType)
             {
                 case SocksRemoteType.DOMAIN:
-                    var data = Encoding.ASCII.GetBytes(address);
-                    addressBytes = new byte[data.Length + 1];
-                    addressBytes[0] = (byte)data.Length;
-                    Buffer.BlockCopy(data, 0, addressBytes, 1, data.Length);
-                    break;
+                    if (string.IsNullOrEmpty(address))
+                    {
+                        throw new SharkException("A SOCKS domain must not be empty.");
+                    }
+                    int byteCount = Encoding.UTF8.GetByteCount(address);
+                    if (byteCount == 0 || byteCount > byte.MaxValue)
+                    {
+                        throw new SharkException("A SOCKS domain must contain between 1 and 255 UTF-8 bytes.");
+                    }
+                    var addressBytes = new byte[byteCount + 1];
+                    addressBytes[0] = (byte)byteCount;
+                    Encoding.UTF8.GetBytes(address, addressBytes.AsSpan(1, byteCount));
+                    return addressBytes;
+
                 case SocksRemoteType.IPV4:
                 case SocksRemoteType.IPV6:
-                    addressBytes = IPAddress.Parse(address).GetAddressBytes();
-                    break;
+                    if (!IPAddress.TryParse(address, out var ip))
+                    {
+                        throw new SharkException($"Invalid IP address '{address}'.");
+                    }
+                    var expectedFamily = addressType == SocksRemoteType.IPV4
+                        ? AddressFamily.InterNetwork
+                        : AddressFamily.InterNetworkV6;
+                    if (ip.AddressFamily != expectedFamily)
+                    {
+                        throw new SharkException($"IP address '{address}' does not match SOCKS address type {addressType}.");
+                    }
+                    return ip.GetAddressBytes();
+
                 default:
-                    break;
+                    throw new SharkException($"Unsupported SOCKS address type {addressType}.");
             }
-            return addressBytes;
+        }
+
+        public static bool TryDecodeAddress(
+            ReadOnlyMemory<byte> buffer,
+            byte addressType,
+            out string? address,
+            out ReadOnlyMemory<byte> left)
+        {
+            address = null;
+            left = buffer;
+
+            switch (addressType)
+            {
+                case SocksRemoteType.IPV4:
+                    if (buffer.Length < 4)
+                    {
+                        return false;
+                    }
+                    address = new IPAddress(buffer[..4].Span).ToString();
+                    left = buffer[4..];
+                    return true;
+
+                case SocksRemoteType.DOMAIN:
+                    if (buffer.Length < 2)
+                    {
+                        return false;
+                    }
+                    int count = buffer.Span[0];
+                    if (count == 0 || buffer.Length < count + 1)
+                    {
+                        return false;
+                    }
+                    address = Encoding.UTF8.GetString(buffer.Slice(1, count).Span);
+                    left = buffer[(count + 1)..];
+                    return true;
+
+                case SocksRemoteType.IPV6:
+                    if (buffer.Length < 16)
+                    {
+                        return false;
+                    }
+                    address = new IPAddress(buffer[..16].Span).ToString();
+                    left = buffer[16..];
+                    return true;
+
+                default:
+                    return false;
+            }
         }
 
         public static string DecodeAddress(ReadOnlyMemory<byte> buffer, byte addressType, out ReadOnlyMemory<byte> left)
         {
-            string result = null;
-            switch (addressType)
+            if (!TryDecodeAddress(buffer, addressType, out var address, out left))
             {
-                case SocksRemoteType.IPV4:
-                    result = new IPAddress(buffer[..4].Span).ToString();
-                    left = buffer[4..];
-                    break;
-                case SocksRemoteType.DOMAIN:
-                    int count = buffer.Span[0];
-                    result = Encoding.ASCII.GetString(buffer[1..(count + 1)].Span);
-                    left = buffer[(count + 1)..];
-                    break;
-                case SocksRemoteType.IPV6:
-                    result = new IPAddress(buffer[..16].Span).ToString();
-                    left = buffer[16..];
-                    break;
-                default:
-                    left = buffer;
-                    break;
+                throw new SharkException($"Invalid or truncated SOCKS address for type {addressType}.");
             }
-            return result;
+            return address!;
         }
 
         public SocksRemote Clone()
         {
-            return new SocksRemote()
+            return new SocksRemote
             {
                 AddressType = AddressType,
                 Address = Address,
@@ -259,9 +288,6 @@ namespace Shark.Data
             };
         }
 
-        object ICloneable.Clone()
-        {
-            return Clone();
-        }
+        object ICloneable.Clone() => Clone();
     }
 }

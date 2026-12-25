@@ -1,117 +1,177 @@
 using Shark.Constants;
-using Shark.Security;
 using System;
 using System.Buffers.Binary;
+using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 
 namespace Shark.Data
 {
-    [StructLayout(LayoutKind.Explicit)]
-    public unsafe struct BlockData
+    /// <summary>
+    /// Represents a Shark v9 tunnel frame with a canonical 24-byte little-endian header.
+    /// Header layout:
+    ///   [0..1]   ushort Magic       (0x534B, 'S','K')
+    ///   [2]      byte   Version     (9)
+    ///   [3]      byte   Type        (<see cref="BlockType"/>)
+    ///   [4..7]   int    Id
+    ///   [8..11]  int    Flags
+    ///   [12..15] int    BlockNumber
+    ///   [16..19] int    Reserved
+    ///   [20..23] int    Length
+    /// </summary>
+    public struct BlockData
     {
         public const int HEADER_SIZE = 24;
+        public const ushort MAGIC = SharkDefaults.ProtocolMagic;
+        public const byte VERSION = SharkDefaults.ProtocolVersion;
 
-        [FieldOffset(0)]
-        private fixed byte _bin[HEADER_SIZE];
-        [FieldOffset(0)]
-        public int Id;
-        [FieldOffset(4)]
-        public int Rev;
-        [FieldOffset(8)]
+        public ushort Magic;
+        public byte Version;
         public byte Type;
-
-        // unused fields
-        [FieldOffset(9)]
-        public byte Pad0;
-        [FieldOffset(10)]
-        public byte Pad1;
-        [FieldOffset(11)]
-        public byte Pad2;
-
-
-        [FieldOffset(12)]
+        public int Id;
+        public int Flags;
         public int BlockNumber;
-        [FieldOffset(16)]
-        public uint BodyCrc32;
-        [FieldOffset(20)]
+        public int Reserved;
         public int Length;
 
-        // data field
-        [FieldOffset(HEADER_SIZE % 8 == 0 ? HEADER_SIZE : (HEADER_SIZE / 8 + 1) * 8)]
         public Memory<byte> Data;
+
         public readonly bool IsValid => Type != BlockType.INVALID;
 
-        private readonly uint ComputeCrc()
+        /// <summary>
+        /// Writes the canonical 24-byte little-endian header into <paramref name="destination"/>,
+        /// updating <see cref="Magic"/>, <see cref="Version"/>, and <see cref="Length"/> from <see cref="Data"/>.
+        /// </summary>
+        public void WriteHeader(Span<byte> destination)
         {
-            uint crc = Crc32.Compute(Data.Span);
-
-            // Preserve the little-endian CRC field in the native-layout header.
-            return BitConverter.IsLittleEndian ? crc : BinaryPrimitives.ReverseEndianness(crc);
+            int length = Data.Length;
+            Magic = MAGIC;
+            Version = VERSION;
+            Length = length;
+            WriteHeaderCore(destination, Type, Id, Flags, BlockNumber, Reserved, length);
         }
 
-        public void Check()
+        /// <summary>
+        /// Writes the canonical 24-byte little-endian header into <paramref name="destination"/>
+        /// using an explicit wire <paramref name="payloadLength"/> (for example, ciphertext + AEAD tag length).
+        /// </summary>
+        public readonly void WriteHeader(Span<byte> destination, int payloadLength)
         {
-            if (Type == BlockType.INVALID)
-            {
-                return;
-            }
-
-            if (Data.Length != Length)
-            {
-                MarkInvalid();
-                return;
-            }
-
-            if (ComputeCrc() != BodyCrc32)
-            {
-                MarkInvalid();
-                return;
-            }
+            WriteHeaderCore(destination, Type, Id, Flags, BlockNumber, Reserved, payloadLength);
         }
 
-        public void MarkInvalid()
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private static void WriteHeaderCore(
+            Span<byte> destination,
+            byte type,
+            int id,
+            int flags,
+            int blockNumber,
+            int reserved,
+            int length)
         {
-            Type = BlockType.INVALID;
-        }
+            if ((uint)destination.Length < HEADER_SIZE)
+            {
+                throw new ArgumentException(
+                    $"Header destination must be at least {HEADER_SIZE} bytes.",
+                    nameof(destination));
+            }
 
-        public ReadOnlySpan<byte> GenerateHeader()
-        {
-            if (Data.Length > SharkDefaults.MaximumBlockLength)
+            if ((uint)length > SharkDefaults.MaximumBlockLength)
             {
                 throw new ArgumentOutOfRangeException(
-                    nameof(Data),
-                    Data.Length,
-                    $"Block length exceeds the maximum of {SharkDefaults.MaximumBlockLength} bytes");
+                    nameof(length),
+                    length,
+                    $"Block length exceeds the maximum of {SharkDefaults.MaximumBlockLength} bytes.");
             }
 
-            Length = Data.Length;
-            BodyCrc32 = ComputeCrc();
-
-
-            fixed (byte* ptr = _bin)
+            ref byte dst = ref MemoryMarshal.GetReference(destination);
+            if (BitConverter.IsLittleEndian)
             {
-                return new ReadOnlySpan<byte>(ptr, HEADER_SIZE);
+                Unsafe.WriteUnaligned(ref dst, MAGIC);
+                Unsafe.Add(ref dst, 2) = VERSION;
+                Unsafe.Add(ref dst, 3) = type;
+                Unsafe.WriteUnaligned(ref Unsafe.Add(ref dst, 4), id);
+                Unsafe.WriteUnaligned(ref Unsafe.Add(ref dst, 8), flags);
+                Unsafe.WriteUnaligned(ref Unsafe.Add(ref dst, 12), blockNumber);
+                Unsafe.WriteUnaligned(ref Unsafe.Add(ref dst, 16), reserved);
+                Unsafe.WriteUnaligned(ref Unsafe.Add(ref dst, 20), length);
+            }
+            else
+            {
+                Unsafe.WriteUnaligned(ref dst, BinaryPrimitives.ReverseEndianness(MAGIC));
+                Unsafe.Add(ref dst, 2) = VERSION;
+                Unsafe.Add(ref dst, 3) = type;
+                Unsafe.WriteUnaligned(ref Unsafe.Add(ref dst, 4), BinaryPrimitives.ReverseEndianness(id));
+                Unsafe.WriteUnaligned(ref Unsafe.Add(ref dst, 8), BinaryPrimitives.ReverseEndianness(flags));
+                Unsafe.WriteUnaligned(ref Unsafe.Add(ref dst, 12), BinaryPrimitives.ReverseEndianness(blockNumber));
+                Unsafe.WriteUnaligned(ref Unsafe.Add(ref dst, 16), BinaryPrimitives.ReverseEndianness(reserved));
+                Unsafe.WriteUnaligned(ref Unsafe.Add(ref dst, 20), BinaryPrimitives.ReverseEndianness(length));
             }
         }
 
-        public override readonly string ToString() => $"{Id}:{Type}:{BlockNumber}:{Length}";
-
         public static bool TryParseHeader(ReadOnlySpan<byte> headerBuffer, out BlockData result)
-        {
-            result = new BlockData();
+            => TryParseHeader(headerBuffer, SharkDefaults.MaximumBlockLength, out result);
 
-            if (headerBuffer.Length != HEADER_SIZE)
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public static bool TryParseHeader(ReadOnlySpan<byte> headerBuffer, int maxAllowedLength, out BlockData result)
+        {
+            if ((uint)headerBuffer.Length < HEADER_SIZE || maxAllowedLength < 0)
             {
+                result = new BlockData { Type = BlockType.INVALID };
                 return false;
             }
 
+            int effectiveMax = Math.Min(maxAllowedLength, SharkDefaults.MaximumBlockLength);
+            ref byte src = ref MemoryMarshal.GetReference(headerBuffer);
 
-            fixed (byte* ptr = result._bin)
+            ushort magic;
+            byte version = Unsafe.Add(ref src, 2);
+            byte type = Unsafe.Add(ref src, 3);
+            int id;
+            int flags;
+            int blockNumber;
+            int reserved;
+            int length;
+
+            if (BitConverter.IsLittleEndian)
             {
-                headerBuffer.CopyTo(new Span<byte>(ptr, HEADER_SIZE));
+                magic = Unsafe.ReadUnaligned<ushort>(ref src);
+                id = Unsafe.ReadUnaligned<int>(ref Unsafe.Add(ref src, 4));
+                flags = Unsafe.ReadUnaligned<int>(ref Unsafe.Add(ref src, 8));
+                blockNumber = Unsafe.ReadUnaligned<int>(ref Unsafe.Add(ref src, 12));
+                reserved = Unsafe.ReadUnaligned<int>(ref Unsafe.Add(ref src, 16));
+                length = Unsafe.ReadUnaligned<int>(ref Unsafe.Add(ref src, 20));
+            }
+            else
+            {
+                magic = BinaryPrimitives.ReverseEndianness(Unsafe.ReadUnaligned<ushort>(ref src));
+                id = BinaryPrimitives.ReverseEndianness(Unsafe.ReadUnaligned<int>(ref Unsafe.Add(ref src, 4)));
+                flags = BinaryPrimitives.ReverseEndianness(Unsafe.ReadUnaligned<int>(ref Unsafe.Add(ref src, 8)));
+                blockNumber = BinaryPrimitives.ReverseEndianness(Unsafe.ReadUnaligned<int>(ref Unsafe.Add(ref src, 12)));
+                reserved = BinaryPrimitives.ReverseEndianness(Unsafe.ReadUnaligned<int>(ref Unsafe.Add(ref src, 16)));
+                length = BinaryPrimitives.ReverseEndianness(Unsafe.ReadUnaligned<int>(ref Unsafe.Add(ref src, 20)));
             }
 
-            return result.Length >= 0 && result.Length <= SharkDefaults.MaximumBlockLength;
+            if (magic != MAGIC || version != VERSION || type == BlockType.INVALID || (uint)length > (uint)effectiveMax)
+            {
+                result = new BlockData { Type = BlockType.INVALID };
+                return false;
+            }
+
+            result = new BlockData
+            {
+                Magic = magic,
+                Version = version,
+                Type = type,
+                Id = id,
+                Flags = flags,
+                BlockNumber = blockNumber,
+                Reserved = reserved,
+                Length = length
+            };
+            return true;
         }
+
+        public override readonly string ToString() => $"{Id}:{Type}:{BlockNumber}:{Length}";
     }
 }

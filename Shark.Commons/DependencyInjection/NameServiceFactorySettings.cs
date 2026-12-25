@@ -8,21 +8,20 @@ namespace Shark.DependencyInjection
     {
         public ServiceLifetime Lifetime { init; get; }
         public string Fallback { init; get; }
-
         public IEqualityComparer<string> Comparer { init; get; }
 
         public NameServiceFactorySettings()
         {
             Lifetime = ServiceLifetime.Transient;
-            Fallback = "";
-            Comparer = StringComparer.Ordinal;
+            Fallback = string.Empty;
+            Comparer = StringComparer.OrdinalIgnoreCase;
         }
 
-        public NameServiceFactorySettings(ServiceLifetime lifetime, string fallback, IEqualityComparer<string> comparer)
+        public NameServiceFactorySettings(ServiceLifetime lifetime, string fallback, IEqualityComparer<string>? comparer = null)
         {
             Lifetime = lifetime;
-            Fallback = fallback;
-            Comparer = comparer;
+            Fallback = fallback ?? string.Empty;
+            Comparer = comparer ?? StringComparer.OrdinalIgnoreCase;
         }
     }
 }

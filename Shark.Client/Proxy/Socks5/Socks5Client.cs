@@ -1,265 +1,301 @@
-using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.Logging;
+using Shark.Client.Net;
 using Shark.Client.Proxy.Socks5.Constants;
 using Shark.Constants;
 using Shark.Data;
-using Shark.Net;
 using Shark.Net.Client;
-using Shark.Utils;
 using System;
 using System.Buffers;
 using System.IO.Pipelines;
-using System.Linq;
 using System.Net;
 using System.Net.Sockets;
+using System.Runtime.CompilerServices;
 using System.Threading;
 using System.Threading.Tasks;
 using static Shark.Client.Proxy.PipeConstants;
 
 namespace Shark.Client.Proxy.Socks5
 {
-    internal class Socks5Client : ProxyClient
+    [SkipLocalsInit]
+    internal sealed class Socks5Client : ProxyClient
     {
-        private readonly TcpClient _client;
-        private readonly NetworkStream _stream;
-        private readonly Pipe _pipe;
-        private Socks5Request _request;
-        private bool _socksFailed;
-        private Socket _udp;
-        private HostData _target;
-        private byte[] _udpReceiveBuffer;
-        private byte[] _udpSendBuffer;
-        private IPAddress _udpClientAddress;
-        private volatile IPEndPoint _lastEndpoint;
-        private readonly CancellationTokenSource _lifetimeCancellation = new();
-        private readonly CancellationToken _lifetimeToken;
-        private int _disconnectSignaled;
-        private int _disposeState;
-        private readonly bool _supportPrivoxy;
+        private const int SioUdpConnReset = -1744830452; // IOC_IN | IOC_VENDOR | 12
+
+        private static readonly byte[] AuthSuccessReply = [Socks.VERSION, SocksAuthType.NO_AUTH];
+        private static readonly byte[] AuthUnavailableReply = [Socks.VERSION, SocksAuthType.UNAVAILABLE];
+        private static readonly byte[] ConnectSuccessReply = Socks5Response.CreateReplyBytes(SocksResponse.SUCCESS);
+
+        private readonly ProxySocketSession _session;
+
+        private Socks5Request? _request;
+        private Socket? _udp;
+        private HostData? _target;
+        private IPAddress? _udpClientAddress;
+        private IPAddress? _expectedUdpHintAddress;
+        private volatile IPEndPoint? _lastEndpoint;
 
         public override ILogger Logger { get; }
-
         public override IServiceProvider ServiceProvider { get; }
 
-        public override event Action<ISocketClient> RemoteDisconnected;
-
-        public Socks5Client(TcpClient tcp,
+        public Socks5Client(
+            int id,
+            TcpClient tcp,
             IProxyServer server,
-            ISharkClient shark,
             ILogger<Socks5Client> logger,
-            IConfiguration configuration,
-            IServiceProvider serviceProvider) : base(server, shark)
+            IServiceProvider serviceProvider)
+            : this(id, new ProxySocketSession(tcp), server, logger, serviceProvider)
+        {
+        }
+
+        internal Socks5Client(
+            int id,
+            ProxySocketSession session,
+            IProxyServer server,
+            ILogger<Socks5Client> logger,
+            IServiceProvider serviceProvider) : base(id, server)
         {
             Logger = logger;
             ServiceProvider = serviceProvider;
-            _lifetimeToken = _lifetimeCancellation.Token;
-            _client = tcp;
-            _stream = _client.GetStream();
-            _pipe = new Pipe(DefaultPipeOptions);
-            _socksFailed = false;
-
-            if (!bool.TryParse(configuration["privoxy:supported"], out _supportPrivoxy))
-            {
-                _supportPrivoxy = false;
-            }
-
+            _session = session;
         }
 
-        public override async Task<bool> ProcessSharkData(BlockData block)
+        public override async Task<HostData> StartAndProcessRequest(CancellationToken cancellationToken = default)
         {
-            if (block.Type == BlockType.CONNECTED)
+            using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, _session.LifetimeToken);
+            var ct = linkedCts.Token;
+
+            _session.EnsureReaderStarted(Logger, Id);
+
+            byte[] header = await ReadBytesAsync(2, ct).ConfigureAwait(false);
+            if (header[0] != Socks.VERSION)
             {
-                Socks5Response resp;
-                if (_target.Type == RemoteType.Tcp)
-                {
-                    resp = Socks5Response.FromRequest(_request, SocksResponse.SUCCESS, _supportPrivoxy);
-                    var data = resp.ToBytes();
-
-                    await WriteAsync(data);
-                    await FlushAsync();
-                    if (Logger.IsEnabled(LogLevel.Information))
-                    {
-                        Logger.LogInformation("{Target} connected, {Id}", _target, Id);
-                    }
-
-#pragma warning disable CS4014
-                    ProcessData();
-#pragma warning restore CS4014
-                    CompleteConnection(true);
-                }
-                else if (_target.Type == RemoteType.Udp)
-                {
-                    resp = Socks5Response.FromRequest(_request, (IPEndPoint)_udp.LocalEndPoint);
-                    var data = resp.ToBytes();
-                    await WriteAsync(data);
-
-                    if (Logger.IsEnabled(LogLevel.Information))
-                    {
-                        Logger.LogInformation("Udp relay started, {Id}", Id);
-                    }
-                    CompleteConnection(true);
-                    _ = StartUdpRelay();
-                    _ = MonitorUdpControlConnection();
-                }
+                throw new SocksException($"Unsupported SOCKS version 0x{header[0]:X2}.");
             }
-            else if (block.Type == BlockType.CONNECT_FAILED)
+
+            byte[] methods = await ReadBytesAsync(header[1], ct).ConfigureAwait(false);
+            bool supportsNoAuth = false;
+            for (int i = 0; i < methods.Length; i++)
             {
-                var resp = Socks5Response.FromRequest(_request, SocksResponse.CANNOT_CONNECT, _supportPrivoxy);
-                var data = resp.ToBytes();
-                await WriteAsync(data);
-                await FlushAsync();
-
-                _pipe.Reader.Complete();
-
-                Logger.LogWarning("Connect to {Target} failed, {Id}", _target, Id);
-
-                CompleteConnection(false);
-
-                return false;
-            }
-            else if (block.Type == BlockType.DATA)
-            {
-                if (_target.IsUdp)
+                if (methods[i] == SocksAuthType.NO_AUTH)
                 {
-                    if (_lifetimeToken.IsCancellationRequested)
-                    {
-                        return false;
-                    }
-                    var endpoint = _lastEndpoint;
-                    if (endpoint == null || block.Data.Length > _udpSendBuffer.Length - Socks5UdpRelayRequest.HeaderSize ||
-                        !SocksRemote.TryGetHeaderLength(block.Data.Span, out _))
-                    {
-                        if (Logger.IsEnabled(LogLevel.Debug))
-                        {
-                            Logger.LogDebug("Dropped an invalid or oversized UDP reply for {Id}", Id);
-                        }
-                        return !_socksFailed;
-                    }
-
-                    _udpSendBuffer.AsSpan(0, Socks5UdpRelayRequest.HeaderSize).Clear();
-                    block.Data.CopyTo(_udpSendBuffer.AsMemory(Socks5UdpRelayRequest.HeaderSize));
-                    try
-                    {
-                        await _udp.SendToAsync(
-                            _udpSendBuffer.AsMemory(0, block.Data.Length + Socks5UdpRelayRequest.HeaderSize),
-                            SocketFlags.None,
-                            endpoint,
-                            _lifetimeToken);
-                    }
-                    catch (SocketException ex)
-                    {
-                        if (Logger.IsEnabled(LogLevel.Debug))
-                        {
-                            Logger.LogDebug(ex, "Dropped a UDP reply that could not be sent for {Id}", Id);
-                        }
-                    }
-                    catch (OperationCanceledException) when (_lifetimeToken.IsCancellationRequested)
-                    {
-                        return false;
-                    }
-                    catch (ObjectDisposedException) when (_lifetimeToken.IsCancellationRequested)
-                    {
-                        return false;
-                    }
-                }
-                else
-                {
-                    await WriteAsync(block.Data);
-                    await FlushAsync();
+                    supportsNoAuth = true;
+                    break;
                 }
             }
 
-            return !_socksFailed;
+            await _session.Stream.WriteAsync(supportsNoAuth ? AuthSuccessReply : AuthUnavailableReply, ct).ConfigureAwait(false);
+            await _session.Stream.FlushAsync(ct).ConfigureAwait(false);
+
+            if (!supportsNoAuth)
+            {
+                _session.ShutdownSendQuietly();
+                Logger.LogDebug("SOCKS5 client {Id} did not offer NO_AUTH method", Id);
+                throw new SocksException("No acceptable SOCKS5 authentication method.");
+            }
+
+            return await ProcessRequestAsync(ct).ConfigureAwait(false);
         }
 
-        public override async Task<HostData> StartAndProcessRequest()
+        private async Task<HostData> ProcessRequestAsync(CancellationToken ct)
         {
-            _ = ReadFromStream();
-
-            var header = await ReadAuthHeader();
-
-            if (Socks.VERSION != header[0])
-            {
-                throw new InvalidOperationException("Socks version not matched");
-            }
-
-            var methods = await ReadAuthMethods(header[1]);
-            var valid = false;
-
-            foreach (var method in methods)
-            {
-                if (method == SocksAuthType.NO_AUTH)
-                {
-                    valid = true;
-                }
-            }
-
-            byte auth = valid ? SocksAuthType.NO_AUTH : SocksAuthType.UNAVAILABLE;
-
-            await WriteAsync(new byte[] { Socks.VERSION, auth });
-            await FlushAsync();
-
-            if (valid)
-            {
-                return await ProcessRequest();
-            }
-            else
-            {
-                Logger.LogError("No valid auth method");
-                throw new SocksException("Socks auth failed");
-            }
-        }
-
-        private async Task<HostData> ProcessRequest()
-        {
-            _request = await ReadRequest();
+            _request = await ReadRequestAsync(ct).ConfigureAwait(false);
 
             if (_request.Command == SocksCommand.CONNECT)
             {
-                _target = new HostData() { Address = _request.Remote.Address, Port = _request.Remote.Port };
+                if (string.IsNullOrWhiteSpace(_request.Remote.Address)
+                    || _request.Remote.Port == 0
+                    || ContainsControlOrWhitespace(_request.Remote.Address))
+                {
+                    await SendReplyAndCompleteReaderAsync(SocksResponse.GENERAL_FAILURE, ct).ConfigureAwait(false);
+                    throw new SocksException("SOCKS5 CONNECT requires a valid target address and non-zero port.");
+                }
+
+                _target = new HostData
+                {
+                    Address = _request.Remote.Address,
+                    Port = _request.Remote.Port,
+                    Type = RemoteType.Tcp
+                };
+
                 if (Logger.IsEnabled(LogLevel.Information))
                 {
                     Logger.LogInformation("Connecting to {Target}, {Id}", _target, Id);
                 }
+
                 return _target;
             }
-            else if (_request.Command == SocksCommand.UDP)
+
+            if (_request.Command == SocksCommand.UDP)
             {
                 if (Logger.IsEnabled(LogLevel.Information))
                 {
-                    Logger.LogInformation("Config udp relay, {Id}", Id);
+                    Logger.LogInformation("Configuring SOCKS5 UDP relay, {Id}", Id);
                 }
-                _target = new HostData()
+
+                _target = new HostData
                 {
                     Address = _request.Remote.Address,
                     Port = _request.Remote.Port,
                     Type = RemoteType.Udp
                 };
-                BindUdp();
+
+                // RFC 1928 §7: if client supplies an explicit non-zero DST.ADDR IP, restrict UDP source to that IP as well.
+                if ((_request.Remote.AddressType == SocksAddressType.IPV4 || _request.Remote.AddressType == SocksAddressType.IPV6)
+                    && IPAddress.TryParse(_request.Remote.Address, out var dstIp))
+                {
+                    dstIp = dstIp.IsIPv4MappedToIPv6 ? dstIp.MapToIPv4() : dstIp;
+                    if (!dstIp.Equals(IPAddress.Any) && !dstIp.Equals(IPAddress.IPv6Any))
+                    {
+                        _expectedUdpHintAddress = dstIp;
+                    }
+                }
+
+                try
+                {
+                    BindUdp();
+                }
+                catch (SocketException ex)
+                {
+                    await SendReplyAndCompleteReaderAsync(SocksResponse.GENERAL_FAILURE, ct).ConfigureAwait(false);
+                    throw new SocksException("Failed to bind local SOCKS5 UDP relay socket.", ex);
+                }
+
+                _session.SuppressReadErrorLogging = true;
                 return _target;
             }
 
-            var resp = Socks5Response.FromRequest(_request, SocksResponse.CANNOT_CONNECT, _supportPrivoxy);
-            var data = resp.ToBytes();
+            await SendReplyAndCompleteReaderAsync(SocksResponse.COMMAND_NOT_SUPPORTED, ct).ConfigureAwait(false);
+            throw new SocksException($"Unsupported SOCKS5 command 0x{_request.Command:X2}.");
+        }
 
-            await WriteAsync(data);
-            await FlushAsync();
+        private static bool ContainsControlOrWhitespace(string value)
+        {
+            foreach (char c in value)
+            {
+                if (c <= 0x20 || c == 0x7F)
+                {
+                    return true;
+                }
+            }
 
-            _pipe.Reader.Complete();
+            return false;
+        }
 
-            throw new SocksException("Command not supported");
+        private async Task<Socks5Request> ReadRequestAsync(CancellationToken ct)
+        {
+            // Read fixed 4-byte prefix [VER, CMD, RSV, ATYP] first so invalid VER/RSV/ATYP fail immediately.
+            byte[] header = await ReadBytesAsync(4, ct).ConfigureAwait(false);
+            if (header[0] != Socks.VERSION || header[2] != 0x00)
+            {
+                await SendReplyAndCompleteReaderAsync(SocksResponse.GENERAL_FAILURE, ct).ConfigureAwait(false);
+                throw new SocksException($"Invalid SOCKS5 request header (VER=0x{header[0]:X2}, RSV=0x{header[2]:X2}).");
+            }
+
+            byte atyp = header[3];
+            byte[] fullRequest;
+
+            switch (atyp)
+            {
+                case SocksAddressType.IPV4:
+                {
+                    byte[] body = await ReadBytesAsync(6, ct).ConfigureAwait(false); // 4B IPv4 + 2B port
+                    fullRequest = Combine(header, body);
+                    break;
+                }
+                case SocksAddressType.IPV6:
+                {
+                    byte[] body = await ReadBytesAsync(18, ct).ConfigureAwait(false); // 16B IPv6 + 2B port
+                    fullRequest = Combine(header, body);
+                    break;
+                }
+                case SocksAddressType.DOMAIN:
+                {
+                    byte[] lenByte = await ReadBytesAsync(1, ct).ConfigureAwait(false);
+                    int domainLen = lenByte[0];
+                    if (domainLen == 0)
+                    {
+                        await SendReplyAndCompleteReaderAsync(SocksResponse.GENERAL_FAILURE, ct).ConfigureAwait(false);
+                        throw new SocksException("SOCKS5 domain length must be greater than 0.");
+                    }
+
+                    byte[] body = await ReadBytesAsync(domainLen + 2, ct).ConfigureAwait(false);
+                    fullRequest = new byte[5 + body.Length];
+                    Buffer.BlockCopy(header, 0, fullRequest, 0, 4);
+                    fullRequest[4] = lenByte[0];
+                    Buffer.BlockCopy(body, 0, fullRequest, 5, body.Length);
+                    break;
+                }
+                default:
+                    await SendReplyAndCompleteReaderAsync(SocksResponse.ADDRESS_TYPE_NOT_SUPPORTED, ct).ConfigureAwait(false);
+                    throw new SocksException($"Unsupported SOCKS5 address type 0x{atyp:X2}.");
+            }
+
+            return Socks5Request.FormBytes(fullRequest);
+        }
+
+        private static byte[] Combine(byte[] first, byte[] second)
+        {
+            byte[] result = new byte[first.Length + second.Length];
+            Buffer.BlockCopy(first, 0, result, 0, first.Length);
+            Buffer.BlockCopy(second, 0, result, first.Length, second.Length);
+            return result;
+        }
+
+        private async Task<byte[]> ReadBytesAsync(int count, CancellationToken ct)
+        {
+            // Short-circuit 0-byte reads (e.g. NMETHODS == 0) so we immediately reply [0x05, 0xFF] instead of hanging.
+            if (count == 0)
+            {
+                return [];
+            }
+
+            var reader = _session.Pipe.Reader;
+            while (true)
+            {
+                ReadResult read = await reader.ReadAsync(ct).ConfigureAwait(false);
+                ReadOnlySequence<byte> buffer = read.Buffer;
+
+                if (buffer.Length >= count)
+                {
+                    ReadOnlySequence<byte> slice = buffer.Slice(0, count);
+                    byte[] resultBytes = slice.ToArray();
+                    reader.AdvanceTo(slice.End);
+                    return resultBytes;
+                }
+
+                // Two-arg AdvanceTo(consumed, examined) prevents 100% CPU busy-spin on partial TCP reads.
+                reader.AdvanceTo(buffer.Start, buffer.End);
+
+                if (read.IsCompleted || read.IsCanceled)
+                {
+                    reader.Complete();
+                    throw new SocksException("SOCKS5 client closed before sending expected bytes.");
+                }
+            }
         }
 
         private void BindUdp()
         {
-            var localAddress = ((IPEndPoint)_client.Client.LocalEndPoint).Address;
-            var remoteAddress = ((IPEndPoint)_client.Client.RemoteEndPoint).Address;
+            var localAddress = ((IPEndPoint)_session.Client.Client.LocalEndPoint!).Address;
+            var remoteAddress = ((IPEndPoint)_session.Client.Client.RemoteEndPoint!).Address;
             localAddress = localAddress.IsIPv4MappedToIPv6 ? localAddress.MapToIPv4() : localAddress;
             _udpClientAddress = remoteAddress.IsIPv4MappedToIPv6 ? remoteAddress.MapToIPv4() : remoteAddress;
+
+            // Do NOT force DontFragment so standard-MTU and EDNS0/DNSSEC UDP packets up to 65,535 bytes pass cleanly.
             var udp = new Socket(localAddress.AddressFamily, SocketType.Dgram, ProtocolType.Udp);
             try
             {
-                UdpSocketUtils.DisableFragmentation(udp);
+                if (OperatingSystem.IsWindows())
+                {
+                    try
+                    {
+                        udp.IOControl((IOControlCode)SioUdpConnReset, [0, 0, 0, 0], null);
+                    }
+                    catch
+                    {
+                    }
+                }
+
                 udp.Bind(new IPEndPoint(localAddress, 0));
             }
             catch
@@ -267,259 +303,89 @@ namespace Shark.Client.Proxy.Socks5
                 udp.Dispose();
                 throw;
             }
+
             _udp = udp;
-            int maximumPayloadLength = UdpSocketUtils.GetMaximumPayloadLength(localAddress.AddressFamily);
-            _udpReceiveBuffer = new byte[maximumPayloadLength];
-            _udpSendBuffer = new byte[maximumPayloadLength];
             if (Logger.IsEnabled(LogLevel.Information))
             {
-                Logger.LogInformation(
-                    "Bound UDP on {LocalEndPoint}, {Id}",
-                    _udp.LocalEndPoint,
-                    Id);
+                Logger.LogInformation("Bound SOCKS5 UDP relay on {LocalEndPoint}, {Id}", _udp.LocalEndPoint, Id);
             }
         }
 
-        protected async Task<Socks5Request> ReadRequest()
+        internal override async Task RunTunnelSessionAsync(ITunnelStream tunnelStream, CancellationToken cancellationToken = default)
         {
-            var header = await ReadBytes(5);
-            byte[] host;
-            if (header[3] == SocksAddressType.IPV4)
-            {
-                host = await ReadBytes(5);
-            }
-            else if (header[3] == SocksAddressType.IPV6)
-            {
-                host = await ReadBytes(17);
-            }
-            else
-            {
-                host = await ReadBytes(header[4] + 2);
-            }
-            return Socks5Request.FormBytes(header.Concat(host).ToArray());
-        }
+            using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, _session.LifetimeToken);
+            var ct = linkedCts.Token;
 
-        protected Task<byte[]> ReadAuthHeader()
-        {
-            return ReadBytes(2);
-        }
-
-        protected Task<byte[]> ReadAuthMethods(int count)
-        {
-            return ReadBytes(count);
-        }
-
-        protected async Task<byte[]> ReadBytes(int count)
-        {
-            var reader = _pipe.Reader;
-            var read = await reader.ReadAsync();
-            while (read.Buffer.Length < count)
+            if (_target!.Type == RemoteType.Tcp)
             {
-                reader.AdvanceTo(read.Buffer.Start);
-
-                // check read result status
-                if (read.IsCompleted)
+                // Send RFC 1928 0x00 reply with constant 0.0.0.0:0 strictly BEFORE starting downlink reads.
+                await _session.Stream.WriteAsync(ConnectSuccessReply, ct).ConfigureAwait(false);
+                if (Logger.IsEnabled(LogLevel.Information))
                 {
-                    reader.Complete();
-                    throw new SocksException("No enough data to read");
+                    Logger.LogInformation("{Target} connected, {Id}", _target, Id);
                 }
 
-                read = await reader.ReadAsync();
-            }
-
-            var buffer = read.Buffer;
-            var result = buffer.Slice(0, count);
-            var resultBytes = result.ToArray();
-
-            reader.AdvanceTo(result.End);
-
-            return resultBytes;
-        }
-
-        private void CloseConnection()
-        {
-            if (Interlocked.Exchange(ref _disconnectSignaled, 1) != 0)
-            {
+                await RunTcpBridgeAsync(_session.Pipe.Reader, _session.Stream, _session.Client.Client, tunnelStream, ct)
+                    .ConfigureAwait(false);
                 return;
             }
-            _socksFailed = true;
-            try
-            {
-                _lifetimeCancellation.Cancel();
-            }
-            catch (ObjectDisposedException)
-            {
-            }
 
-            if (!(_target?.IsUdp ?? false))
-            {
-                try
-                {
-                    _client.Client?.Shutdown(SocketShutdown.Send);
-                }
-                catch (Exception)
-                {
-                    Logger.LogWarning("Socket errored before shutdown and disconnect");
-                }
-            }
+            // UDP Associate: reply with bound local UDP endpoint strictly BEFORE starting relay loops.
+            byte[] udpReply = Socks5Response.FromRequest(_request!, (IPEndPoint)_udp!.LocalEndPoint!).ToBytes();
+            await _session.Stream.WriteAsync(udpReply, ct).ConfigureAwait(false);
+            await _session.Stream.FlushAsync(ct).ConfigureAwait(false);
+
             if (Logger.IsEnabled(LogLevel.Information))
             {
-                Logger.LogInformation("Socks no data to read, closed {Id}", Id);
+                Logger.LogInformation("SOCKS5 UDP relay started, {Id}", Id);
             }
-            RemoteDisconnected?.Invoke(this);
+
+            using var udpCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            var controlTask = MonitorUdpControlConnectionAsync(udpCts);
+            var uplinkTask = RunUdpUplinkAsync(tunnelStream, udpCts);
+            var downlinkTask = RunUdpDownlinkAsync(tunnelStream, udpCts);
+
+            await Task.WhenAll(controlTask, uplinkTask, downlinkTask).ConfigureAwait(false);
         }
 
-        private async Task ReadFromStream()
+        internal override async Task SendConnectFailedAsync(MuxConnectStatus status, CancellationToken cancellationToken = default)
         {
-            var writer = _pipe.Writer;
+            byte replyCode = SocksResponse.FromMuxStatus(status);
+            await SendReplyAndCompleteReaderAsync(replyCode, cancellationToken).ConfigureAwait(false);
+            Logger.LogWarning("Connect to {Target} failed ({Status}), {Id}", _target, status, Id);
+        }
+
+        private async Task SendReplyAndCompleteReaderAsync(byte replyCode, CancellationToken ct)
+        {
             try
             {
-                while (true)
-                {
-                    var memory = writer.GetMemory(BUFFER_SIZE);
-                    int read = await _stream.ReadAsync(memory, _lifetimeToken);
-                    if (read == 0)
-                    {
-                        break;
-                    }
-
-                    writer.Advance(read);
-
-                    var flushResult = await writer.FlushAsync(_lifetimeToken);
-
-                    if (flushResult.IsCompleted)
-                    {
-                        break;
-                    }
-                }
+                byte[] reply = Socks5Response.CreateReplyBytes(replyCode);
+                using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(ct, _session.LifetimeToken);
+                await _session.Stream.WriteAsync(reply, linkedCts.Token).ConfigureAwait(false);
+                await _session.Stream.FlushAsync(linkedCts.Token).ConfigureAwait(false);
+                _session.ShutdownSendQuietly();
             }
-            catch (OperationCanceledException) when (_lifetimeToken.IsCancellationRequested)
+            catch
             {
-            }
-            catch (Exception ex)
-            {
-                if (!(_target?.IsUdp ?? false))
-                {
-                    Logger.LogError(ex, "Socks read failed");
-                }
             }
             finally
             {
-                writer.Complete();
+                try { _session.Pipe.Reader.Complete(); } catch { }
             }
-
         }
 
-        private Task ProcessData()
+        /// <summary>
+        /// RFC 1928 §7: A UDP association terminates strictly when the associated TCP control connection closes.
+        /// </summary>
+        private async Task MonitorUdpControlConnectionAsync(CancellationTokenSource udpCts)
         {
-            var reader = _pipe.Reader;
-            return Task.Run(async () =>
-            {
-                try
-                {
-                    await ForwardData(reader);
-                }
-                catch (Exception e)
-                {
-                    Logger.LogError(e, "Socks errored");
-                }
-
-                CloseConnection();
-                reader.Complete();
-                _socksFailed = true;
-            });
-        }
-
-        private Task StartUdpRelay()
-        {
-            return Task.Run(async () =>
-            {
-                using var receiveCancellation = CancellationTokenSource.CreateLinkedTokenSource(_lifetimeToken);
-                try
-                {
-                    int dataNumber = 0;
-                    var remoteEndPoint = new IPEndPoint(
-                        _udp.AddressFamily == AddressFamily.InterNetworkV6 ? IPAddress.IPv6Any : IPAddress.Any, 0);
-                    while (!_lifetimeToken.IsCancellationRequested)
-                    {
-                        SocketReceiveMessageFromResult read;
-                        receiveCancellation.CancelAfter(TimeSpan.FromSeconds(30));
-                        try
-                        {
-                            read = await _udp.ReceiveMessageFromAsync(
-                                _udpReceiveBuffer,
-                                SocketFlags.None,
-                                remoteEndPoint,
-                                receiveCancellation.Token);
-                        }
-                        catch (SocketException ex) when (ex.SocketErrorCode is SocketError.MessageSize or SocketError.ConnectionReset or SocketError.ConnectionRefused)
-                        {
-                            if (Logger.IsEnabled(LogLevel.Debug))
-                            {
-                                Logger.LogDebug(ex, "Dropped a UDP receive error for {Id}", Id);
-                            }
-                            continue;
-                        }
-                        finally
-                        {
-                            receiveCancellation.CancelAfter(Timeout.InfiniteTimeSpan);
-                        }
-
-                        if ((read.SocketFlags & SocketFlags.Truncated) != 0 ||
-                            !Socks5UdpRelayRequest.TryGetRelayData(_udpReceiveBuffer.AsMemory(0, read.ReceivedBytes), out var data))
-                        {
-                            if (Logger.IsEnabled(LogLevel.Debug))
-                            {
-                                Logger.LogDebug("Dropped an invalid or fragmented SOCKS UDP packet for {Id}", Id);
-                            }
-                            continue;
-                        }
-
-                        var remote = (IPEndPoint)read.RemoteEndPoint;
-                        var address = remote.Address.IsIPv4MappedToIPv6 ? remote.Address.MapToIPv4() : remote.Address;
-                        var knownEndpoint = _lastEndpoint;
-                        if (!address.Equals(_udpClientAddress) ||
-                            (_target.Port != 0 && remote.Port != _target.Port) ||
-                            (knownEndpoint != null && remote.Port != knownEndpoint.Port))
-                        {
-                            continue;
-                        }
-
-                        _lastEndpoint = new IPEndPoint(address, remote.Port);
-                        var block = new BlockData() { Id = Id, BlockNumber = dataNumber++, Type = BlockType.DATA };
-                        Shark.EncryptBlock(ref block, data.Span);
-                        await Shark.WriteBlock(block);
-                    }
-                }
-                catch (OperationCanceledException) when (_lifetimeToken.IsCancellationRequested)
-                {
-                }
-                catch (OperationCanceledException)
-                {
-                    Logger.LogWarning("UDP relay receive timed out for {Id}", Id);
-                }
-                catch (ObjectDisposedException) when (_lifetimeToken.IsCancellationRequested)
-                {
-                }
-                catch (Exception e)
-                {
-                    Logger.LogError(e, "Socks udp relay errored");
-                }
-                finally
-                {
-                    CloseConnection();
-                }
-            });
-        }
-
-        private async Task MonitorUdpControlConnection()
-        {
-            var reader = _pipe.Reader;
+            var reader = _session.Pipe.Reader;
+            var token = udpCts.Token;
             try
             {
-                while (!_lifetimeToken.IsCancellationRequested)
+                while (!token.IsCancellationRequested)
                 {
-                    var read = await reader.ReadAsync(_lifetimeToken);
+                    ReadResult read = await reader.ReadAsync(token).ConfigureAwait(false);
                     reader.AdvanceTo(read.Buffer.End);
                     if (read.IsCompleted || read.IsCanceled)
                     {
@@ -527,76 +393,201 @@ namespace Shark.Client.Proxy.Socks5
                     }
                 }
             }
-            catch (OperationCanceledException) when (_lifetimeToken.IsCancellationRequested)
+            catch (OperationCanceledException) when (token.IsCancellationRequested)
             {
             }
             catch (Exception ex)
             {
-                Logger.LogDebug(ex, "UDP control connection closed for {Id}", Id);
+                if (Logger.IsEnabled(LogLevel.Debug))
+                {
+                    Logger.LogDebug(ex, "SOCKS5 UDP TCP control connection closed for {Id}", Id);
+                }
             }
             finally
             {
-                reader.Complete();
-                CloseConnection();
+                try { reader.Complete(); } catch { }
+                CancelSessionQuietly(udpCts);
             }
         }
 
-        private void StopTcp()
+        private async Task RunUdpUplinkAsync(ITunnelStream tunnelStream, CancellationTokenSource udpCts)
         {
+            byte[] receiveBuffer = ArrayPool<byte>.Shared.Rent(UdpBufferSize);
+            var token = udpCts.Token;
+            var udp = _udp!;
+            var remoteEndPoint = new IPEndPoint(
+                udp.AddressFamily == AddressFamily.InterNetworkV6 ? IPAddress.IPv6Any : IPAddress.Any, 0);
+
             try
             {
-                _client.Client.Shutdown(SocketShutdown.Both);
-                _client.Client.Disconnect(false);
-            }
-            catch (Exception)
-            {
-                if (!(_target?.IsUdp ?? false))
+                while (!token.IsCancellationRequested)
                 {
-                    Logger.LogWarning("Socket errored before shutdown and disconnect");
+                    SocketReceiveMessageFromResult read;
+                    try
+                    {
+                        read = await udp.ReceiveMessageFromAsync(
+                            receiveBuffer.AsMemory(0, UdpBufferSize),
+                            SocketFlags.None,
+                            remoteEndPoint,
+                            token).ConfigureAwait(false);
+                    }
+                    catch (SocketException ex) when (ex.SocketErrorCode is SocketError.MessageSize or SocketError.ConnectionReset or SocketError.ConnectionRefused)
+                    {
+                        if (Logger.IsEnabled(LogLevel.Debug))
+                        {
+                            Logger.LogDebug(ex, "Dropped a transient UDP receive error for {Id}", Id);
+                        }
+                        continue;
+                    }
+
+                    if ((read.SocketFlags & SocketFlags.Truncated) != 0
+                        || !Socks5UdpRelayRequest.TryGetRelayData(receiveBuffer.AsMemory(0, read.ReceivedBytes), out var data))
+                    {
+                        if (Logger.IsEnabled(LogLevel.Debug))
+                        {
+                            Logger.LogDebug("Dropped an invalid, fragmented, port-0, or oversized SOCKS5 UDP packet for {Id}", Id);
+                        }
+                        continue;
+                    }
+
+                    var remote = (IPEndPoint)read.RemoteEndPoint;
+                    var address = remote.Address.IsIPv4MappedToIPv6 ? remote.Address.MapToIPv4() : remote.Address;
+                    var knownEndpoint = _lastEndpoint;
+
+                    // Strictly verify UDP sender against TCP peer IP, optional explicit DST.ADDR hint, and DST.PORT / learned port.
+                    if (!address.Equals(_udpClientAddress)
+                        || (_expectedUdpHintAddress is not null && !address.Equals(_expectedUdpHintAddress))
+                        || (_target!.Port != 0 && remote.Port != _target.Port)
+                        || (knownEndpoint is not null && remote.Port != knownEndpoint.Port))
+                    {
+                        continue;
+                    }
+
+                    if (knownEndpoint is null)
+                    {
+                        _lastEndpoint = new IPEndPoint(address, remote.Port);
+                    }
+
+                    await tunnelStream.WriteDatagramAsync(data, token).ConfigureAwait(false);
                 }
             }
-            _stream.Dispose();
-            _client.Dispose();
+            catch (OperationCanceledException) when (token.IsCancellationRequested)
+            {
+            }
+            catch (ObjectDisposedException) when (token.IsCancellationRequested)
+            {
+            }
+            catch (Exception ex)
+            {
+                if (Logger.IsEnabled(LogLevel.Debug))
+                {
+                    Logger.LogDebug(ex, "SOCKS5 UDP uplink stopped for {Id}", Id);
+                }
+            }
+            finally
+            {
+                ArrayPool<byte>.Shared.Return(receiveBuffer);
+                CancelSessionQuietly(udpCts);
+            }
+        }
+
+        private async Task RunUdpDownlinkAsync(ITunnelStream tunnelStream, CancellationTokenSource udpCts)
+        {
+            byte[] sendBuffer = ArrayPool<byte>.Shared.Rent(UdpBufferSize);
+            var token = udpCts.Token;
+            var udp = _udp!;
+
+            try
+            {
+                while (!token.IsCancellationRequested)
+                {
+                    int payloadLen = await tunnelStream.ReadDatagramAsync(
+                        sendBuffer.AsMemory(Socks5UdpRelayRequest.HeaderSize, UdpBufferSize - Socks5UdpRelayRequest.HeaderSize),
+                        token).ConfigureAwait(false);
+
+                    if (payloadLen == 0)
+                    {
+                        break;
+                    }
+
+                    var endpoint = _lastEndpoint;
+                    if (endpoint is null
+                        || !SocksRemote.TryGetHeaderLength(sendBuffer.AsSpan(Socks5UdpRelayRequest.HeaderSize, payloadLen), out _))
+                    {
+                        if (Logger.IsEnabled(LogLevel.Debug))
+                        {
+                            Logger.LogDebug("Dropped invalid UDP reply for {Id}", Id);
+                        }
+                        continue;
+                    }
+
+                    sendBuffer.AsSpan(0, Socks5UdpRelayRequest.HeaderSize).Clear();
+                    try
+                    {
+                        await udp.SendToAsync(
+                            sendBuffer.AsMemory(0, payloadLen + Socks5UdpRelayRequest.HeaderSize),
+                            SocketFlags.None,
+                            endpoint,
+                            token).ConfigureAwait(false);
+                    }
+                    catch (SocketException ex)
+                    {
+                        if (Logger.IsEnabled(LogLevel.Debug))
+                        {
+                            Logger.LogDebug(ex, "Dropped UDP reply that could not be delivered for {Id}", Id);
+                        }
+                    }
+                }
+            }
+            catch (OperationCanceledException) when (token.IsCancellationRequested)
+            {
+            }
+            catch (ObjectDisposedException) when (token.IsCancellationRequested)
+            {
+            }
+            catch (Exception ex)
+            {
+                if (Logger.IsEnabled(LogLevel.Debug))
+                {
+                    Logger.LogDebug(ex, "SOCKS5 UDP downlink stopped for {Id}", Id);
+                }
+            }
+            finally
+            {
+                ArrayPool<byte>.Shared.Return(sendBuffer);
+                CancelSessionQuietly(udpCts);
+            }
         }
 
         protected override void Dispose(bool disposing)
         {
-            if (Interlocked.Exchange(ref _disposeState, 1) == 0)
+            if (disposing)
             {
-                if (disposing)
-                {
-                    _socksFailed = true;
-                    RemoteDisconnected = null;
-                    _lifetimeCancellation.Cancel();
-                    StopTcp();
-                    _udp?.Dispose();
-                    _lifetimeCancellation.Dispose();
-                }
-                base.Dispose(disposing);
+                _session.Dispose();
+                _udp?.Dispose();
             }
+
+            base.Dispose(disposing);
         }
 
-        public override async ValueTask<int> ReadAsync(Memory<byte> buffer)
+        public override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
         {
-            var readResult = await _pipe.Reader.ReadAsync();
-            var readLength = Math.Min(readResult.Buffer.Length, buffer.Length);
-            var data = readResult.Buffer.Slice(0, readLength);
-
+            ReadResult readResult = await _session.Pipe.Reader.ReadAsync(cancellationToken).ConfigureAwait(false);
+            long readLength = Math.Min(readResult.Buffer.Length, buffer.Length);
+            ReadOnlySequence<byte> data = readResult.Buffer.Slice(0, readLength);
             data.CopyTo(buffer.Span);
-
-            _pipe.Reader.AdvanceTo(data.End);
-
+            _session.Pipe.Reader.AdvanceTo(data.End);
             return (int)readLength;
         }
 
-        public override ValueTask WriteAsync(ReadOnlyMemory<byte> buffer)
+        public override ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, CancellationToken cancellationToken = default)
         {
-            return _stream.WriteAsync(buffer);
+            return _session.Stream.WriteAsync(buffer, cancellationToken);
         }
 
-        public override Task FlushAsync()
+        public override Task FlushAsync(CancellationToken cancellationToken = default)
         {
-            return _stream.FlushAsync();
+            return _session.Stream.FlushAsync(cancellationToken);
         }
     }
 }

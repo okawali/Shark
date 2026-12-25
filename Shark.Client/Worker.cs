@@ -1,19 +1,17 @@
-using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
 using Shark.Net.Client;
-using System;
 using System.Threading;
 using System.Threading.Tasks;
 
 namespace Shark.Client
 {
-    class Worker(IServiceProvider services) : BackgroundService
+    internal sealed class Worker(IProxyServer proxyServer) : BackgroundService
     {
-        private readonly IServiceProvider _services = services;
+        private readonly IProxyServer _proxyServer = proxyServer;
 
         protected override Task ExecuteAsync(CancellationToken stoppingToken)
         {
-            return _services.GetRequiredService<IProxyServer>().Start(stoppingToken);
+            return _proxyServer.Start(stoppingToken);
         }
     }
 }

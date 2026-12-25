@@ -13,9 +13,12 @@ namespace Shark.DependencyInjection
 
         internal NamedServiceFactoryBuilder(IServiceCollection services, NameServiceFactorySettings settings)
         {
+            ArgumentNullException.ThrowIfNull(services);
+            ArgumentNullException.ThrowIfNull(settings);
+
             _services = services;
             _settings = settings;
-            _registrations = new Dictionary<string, Type>(settings.Comparer);
+            _registrations = new Dictionary<string, Type>(settings.Comparer ?? StringComparer.OrdinalIgnoreCase);
         }
 
         public NamedServiceFactoryBuilder<TService> AddTransient<TImplementation>(string name)
@@ -70,24 +73,46 @@ namespace Shark.DependencyInjection
 
         private NamedServiceFactoryBuilder<TService> Add(string name, Type implementationType, Func<IServiceProvider, object> implementationFactory, ServiceLifetime lifetime)
         {
+            ArgumentException.ThrowIfNullOrWhiteSpace(name);
+            ArgumentNullException.ThrowIfNull(implementationType);
+            ArgumentNullException.ThrowIfNull(implementationFactory);
+
+            if (!typeof(TService).IsAssignableFrom(implementationType))
+            {
+                throw new ArgumentException(
+                    $"Type '{implementationType.FullName}' does not implement '{typeof(TService).FullName}'.",
+                    nameof(implementationType));
+            }
+
             _services.Add(new ServiceDescriptor(implementationType, implementationFactory, lifetime));
-            _registrations.Add(name, implementationType);
+            _registrations[name.Trim()] = implementationType;
             return this;
         }
 
         private NamedServiceFactoryBuilder<TService> Add(string name, Type implementationType, ServiceLifetime lifetime)
         {
+            ArgumentException.ThrowIfNullOrWhiteSpace(name);
+            ArgumentNullException.ThrowIfNull(implementationType);
+
+            if (!typeof(TService).IsAssignableFrom(implementationType))
+            {
+                throw new ArgumentException(
+                    $"Type '{implementationType.FullName}' does not implement '{typeof(TService).FullName}'.",
+                    nameof(implementationType));
+            }
+
             _services.Add(new ServiceDescriptor(implementationType, implementationType, lifetime));
-            _registrations.Add(name, implementationType);
+            _registrations[name.Trim()] = implementationType;
             return this;
         }
 
-
         public void Build()
         {
-            var registrations = _registrations;
-            _services.Add(new ServiceDescriptor(typeof(INamedServiceFactory<TService>),
-                s => new NamedServiceFactory<TService>(s, registrations, _settings.Fallback), _settings.Lifetime));
+            var snapshot = new Dictionary<string, Type>(_registrations, _registrations.Comparer);
+            _services.Add(new ServiceDescriptor(
+                typeof(INamedServiceFactory<TService>),
+                s => new NamedServiceFactory<TService>(s, snapshot, _settings.Fallback),
+                _settings.Lifetime));
         }
     }
 }

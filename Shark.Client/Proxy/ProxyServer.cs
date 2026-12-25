@@ -2,6 +2,7 @@ using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
+using Shark.Client.Net;
 using Shark.Constants;
 using Shark.Data;
 using Shark.Net;
@@ -10,26 +11,29 @@ using Shark.Options;
 using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
-using System.Linq;
-using System.Text;
-using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
 
 namespace Shark.Client.Proxy
 {
-    public abstract class ProxyServer : IProxyServer
+    public abstract class ProxyServer : IProxyServer, IAsyncDisposable
     {
-        private readonly ConcurrentDictionary<int, IProxyClient> _clients;
-        private readonly ConcurrentDictionary<int, ISharkClient> _sharks;
-        private readonly ConcurrentDictionary<ISharkClient, IServiceScope> _sharkScopes;
-        private readonly CancellationTokenSource _lifetimeCancellation;
+        internal const int ScaleOutStreamThreshold = 8;
+        internal const int DefaultAutoMaxPoolSize = 4;
+
+        private readonly ConcurrentDictionary<int, IProxyClient> _clients = new();
+        private readonly ConcurrentDictionary<int, ISharkClient> _sharks = new();
+        private readonly ConcurrentDictionary<ISharkClient, AsyncServiceScope> _sharkScopes = new();
+        private readonly CancellationTokenSource _lifetimeCancellation = new();
+        private readonly Lock _poolSync = new();
+
         private TaskCompletionSource<bool> _poolChanged;
-        private readonly Lock _poolSync;
+        private int _waitingCount;
+        private int _pendingWaiters;
         private int _disposeState;
 
-        protected int _waitingCount;
         protected TimeSpan OperationTimeout { get; }
+        protected CancellationToken ServerLifetimeToken => _lifetimeCancellation.Token;
 
         public bool Disposed => Volatile.Read(ref _disposeState) != 0;
         public abstract ILogger Logger { get; }
@@ -37,113 +41,292 @@ namespace Shark.Client.Proxy
         public IDictionary<int, IProxyClient> Clients => _clients;
         public IDictionary<int, ISharkClient> Sharks => _sharks;
         public int MaxCount => ProxyOptions.Value.MaxClientCount;
+        internal int EffectiveMaxPoolSize => MaxCount == 0 ? DefaultAutoMaxPoolSize : MaxCount;
         public IOptions<ProxyRemoteOptions> ProxyOptions { get; }
         public HostData Remote => ProxyOptions.Value.Remote;
         public IServiceProvider ServiceProvider { get; }
 
-        public ProxyServer(IServiceProvider serviceProvider, IOptions<ProxyRemoteOptions> options)
+        protected ProxyServer(IServiceProvider serviceProvider, IOptions<ProxyRemoteOptions> options)
         {
+            ArgumentNullException.ThrowIfNull(serviceProvider);
+            ArgumentNullException.ThrowIfNull(options);
+
             ProxyOptions = options;
             ServiceProvider = serviceProvider;
-
-            _clients = new ConcurrentDictionary<int, IProxyClient>();
-            _sharks = new ConcurrentDictionary<int, ISharkClient>();
-            _sharkScopes = new ConcurrentDictionary<ISharkClient, IServiceScope>();
-            _lifetimeCancellation = new CancellationTokenSource();
             _poolChanged = CreatePoolSignal();
-            _poolSync = new Lock();
 
-            var configuration = serviceProvider.GetService<IConfiguration>();
-            if (!int.TryParse(configuration?["client:maxWaitTime"], out var seconds) || seconds <= 0)
+            int seconds = options.Value.MaxWaitTimeSeconds;
+            if (seconds <= 0)
             {
-                seconds = (int)SharkDefaults.MaxWaitTime.TotalSeconds;
+                var configuration = serviceProvider.GetService<IConfiguration>();
+                if (!int.TryParse(configuration?["shark:maxWaitTime"] ?? configuration?["client:maxWaitTime"], out seconds) || seconds <= 0)
+                {
+                    seconds = SharkDefaults.DefaultMaxWaitTime / 1000;
+                }
             }
+
             OperationTimeout = TimeSpan.FromSeconds(seconds);
+        }
+
+        protected bool TryRegisterClient(IProxyClient client)
+        {
+            return _clients.TryAdd(client.Id, client);
         }
 
         public virtual void RemoveClient(IProxyClient client)
         {
-            if (client == null)
+            if (client is null)
             {
                 return;
             }
 
             _clients.TryRemove(client.Id, out _);
-            client.Shark?.RemoveRemoteClient(client.Id);
         }
 
-        public Task<ISharkClient> GetOrCreateSharkClient()
+        public async Task<ISharkClient> GetOrCreateSharkClient(CancellationToken cancellationToken = default)
         {
-            return GetOrCreateSharkClient(CancellationToken.None);
-        }
-
-        protected async Task<ISharkClient> GetOrCreateSharkClient(CancellationToken token)
-        {
-            using var waitCancellation = CancellationTokenSource.CreateLinkedTokenSource(token, _lifetimeCancellation.Token);
+            using var waitCancellation = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, _lifetimeCancellation.Token);
             waitCancellation.CancelAfter(OperationTimeout);
 
             while (true)
             {
                 waitCancellation.Token.ThrowIfCancellationRequested();
 
-                ISharkClient[] available;
-                var create = false;
+                ITunnelClient? existing = null;
+                bool createNew = false;
                 Task poolChangedTask;
 
                 lock (_poolSync)
                 {
-                    available = [.. _sharks.Values.Where(shark => shark.Initialized && shark.CanRead && !shark.Disposed)];
-
-                    if (available.Length == 0 &&
-                        (MaxCount == 0 || (_sharks.Count + _waitingCount) < MaxCount))
+                    existing = FindLeastLoadedHealthyLocked();
+                    int totalCapacity = _sharks.Count + _waitingCount;
+                    if (existing is null && totalCapacity < EffectiveMaxPoolSize && _waitingCount == 0)
                     {
                         _waitingCount++;
-                        create = true;
+                        createNew = true;
+                    }
+                    poolChangedTask = _poolChanged.Task;
+                }
+
+                if (existing is not null)
+                {
+                    return existing;
+                }
+
+                if (createNew)
+                {
+                    AsyncServiceScope scope = default;
+                    ITunnelClient? tunnel = null;
+                    bool published = false;
+                    try
+                    {
+                        scope = ServiceProvider.CreateAsyncScope();
+                        tunnel = scope.ServiceProvider.GetRequiredService<ITunnelClient>();
+                        if (!_sharkScopes.TryAdd(tunnel, scope))
+                        {
+                            throw new SharkException("Failed to track shark tunnel service scope.");
+                        }
+
+                        tunnel.TunnelClosed += OnTunnelClosed;
+                        await tunnel.ConnectAndAuthenticateAsync(Remote, waitCancellation.Token).ConfigureAwait(false);
+                        published = PublishShark(tunnel);
+                        if (!published)
+                        {
+                            throw new SharkException("Failed to publish authenticated shark tunnel.");
+                        }
+                        return tunnel;
+                    }
+                    catch
+                    {
+                        if (!published)
+                        {
+                            ReleasePendingShark();
+                        }
+
+                        if (tunnel is not null)
+                        {
+                            RetireShark(tunnel);
+                        }
+                        else
+                        {
+                            await scope.DisposeAsync().ConfigureAwait(false);
+                        }
+                        throw;
+                    }
+                }
+
+                await poolChangedTask.WaitAsync(waitCancellation.Token).ConfigureAwait(false);
+            }
+        }
+
+        /// <summary>
+        /// Dispatches a new proxy stream to the least-loaded healthy tunnel (scaling up to
+        /// <see cref="EffectiveMaxPoolSize"/> when active load exceeds <see cref="ScaleOutStreamThreshold"/>)
+        /// with atomic lease acquisition (zero race with idle close) and 0-RTT initial stream piggybacking
+        /// whenever a new tunnel connection is created.
+        /// </summary>
+        internal async Task<(ITunnelClient Tunnel, TunnelOpenResult Result, bool LeaseHeld)> OpenTunnelStreamAsync(
+            int streamId,
+            HostData target,
+            TimeSpan connectTimeout,
+            CancellationToken cancellationToken)
+        {
+            using var waitCancellation = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, _lifetimeCancellation.Token);
+            waitCancellation.CancelAfter(OperationTimeout);
+
+            while (true)
+            {
+                waitCancellation.Token.ThrowIfCancellationRequested();
+
+                ITunnelClient? leasedExisting = null;
+                bool createNew = false;
+                bool retryImmediately = false;
+                Task poolChangedTask;
+
+                lock (_poolSync)
+                {
+                    ITunnelClient? leastLoaded = FindLeastLoadedHealthyLocked();
+                    int totalCapacity = _sharks.Count + _waitingCount;
+                    bool canGrowPool = totalCapacity < EffectiveMaxPoolSize;
+
+                    if (leastLoaded is null)
+                    {
+                        if (canGrowPool && (_waitingCount == 0 || Volatile.Read(ref _pendingWaiters) >= ScaleOutStreamThreshold))
+                        {
+                            _waitingCount++;
+                            createNew = true;
+                        }
+                    }
+                    else if (leastLoaded.ActiveStreamCount >= ScaleOutStreamThreshold && canGrowPool)
+                    {
+                        _waitingCount++;
+                        createNew = true;
+                    }
+                    else if (leastLoaded.TryAcquireLease())
+                    {
+                        leasedExisting = leastLoaded;
+                    }
+                    else
+                    {
+                        // Candidate just transitioned into closing state; prune and re-evaluate immediately.
+                        if (_sharks.TryGetValue(leastLoaded.Id, out var current) && ReferenceEquals(current, leastLoaded))
+                        {
+                            _sharks.TryRemove(leastLoaded.Id, out _);
+                        }
+                        retryImmediately = true;
                     }
 
                     poolChangedTask = _poolChanged.Task;
                 }
 
-                if (available.Length > 0)
+                if (retryImmediately)
                 {
-                    return available[Random.Shared.Next(available.Length)];
+                    continue;
                 }
 
-                if (create)
+                if (leasedExisting is not null)
                 {
-                    IServiceScope scope = null;
-                    ISharkClient sharkClient = null;
                     try
                     {
-                        Logger.LogDebug("Creating new shark connection");
-                        scope = ServiceProvider.CreateScope();
-                        sharkClient = scope.ServiceProvider.GetRequiredService<ISharkClient>();
-                        if (!_sharkScopes.TryAdd(sharkClient, scope))
+                        var openResult = await leasedExisting.OpenStreamAsync(streamId, target, connectTimeout, cancellationToken)
+                            .ConfigureAwait(false);
+                        return (leasedExisting, openResult, true);
+                    }
+                    catch (TunnelTransportException)
+                    {
+                        leasedExisting.ReleaseLease();
+                        RetireShark(leasedExisting);
+                        throw;
+                    }
+                    catch
+                    {
+                        leasedExisting.ReleaseLease();
+                        throw;
+                    }
+                }
+
+                if (createNew)
+                {
+                    AsyncServiceScope scope = default;
+                    ITunnelClient? tunnel = null;
+                    bool published = false;
+                    bool waitingReleased = false;
+                    bool leaseHeld = false;
+
+                    try
+                    {
+                        Logger.LogDebug("Creating new shark tunnel connection to {Remote}", Remote);
+                        scope = ServiceProvider.CreateAsyncScope();
+                        tunnel = scope.ServiceProvider.GetRequiredService<ITunnelClient>();
+                        if (!_sharkScopes.TryAdd(tunnel, scope))
                         {
-                            throw new SharkException("Failed to track the shark client service scope");
+                            throw new SharkException("Failed to track shark tunnel service scope.");
                         }
 
-                        await sharkClient.ConnectTo(0, Remote.Address, Remote.Port)
-                            .WaitAsync(waitCancellation.Token);
-                        return sharkClient;
+                        tunnel.TunnelClosed += OnTunnelClosed;
+
+                        var openResult = await tunnel.ConnectAndOpenFirstStreamAsync(
+                            Remote,
+                            streamId,
+                            target,
+                            connectTimeout,
+                            onAuthenticated: t =>
+                            {
+                                waitingReleased = true;
+                                if (t.TryAcquireLease())
+                                {
+                                    leaseHeld = true;
+                                    published = PublishShark(t);
+                                    if (!published)
+                                    {
+                                        t.ReleaseLease();
+                                        leaseHeld = false;
+                                    }
+                                }
+                                else
+                                {
+                                    ReleasePendingShark();
+                                }
+                            },
+                            cancellationToken: waitCancellation.Token).ConfigureAwait(false);
+
+                        if (!published)
+                        {
+                            if (openResult.Stream is not null)
+                            {
+                                await openResult.Stream.DisposeAsync().ConfigureAwait(false);
+                            }
+                            throw new TunnelTransportException("Failed to publish authenticated shark tunnel.");
+                        }
+
+                        return (tunnel, openResult, leaseHeld);
                     }
                     catch (Exception ex)
                     {
-                        ReleasePendingShark();
-                        if (sharkClient != null)
+                        if (leaseHeld && tunnel is not null)
                         {
-                            DisposeShark(sharkClient);
+                            tunnel.ReleaseLease();
+                        }
+
+                        if (!waitingReleased)
+                        {
+                            ReleasePendingShark();
+                        }
+
+                        if (tunnel is not null)
+                        {
+                            RetireShark(tunnel);
                         }
                         else
                         {
-                            scope?.Dispose();
+                            await scope.DisposeAsync().ConfigureAwait(false);
                         }
 
                         if (ex is OperationCanceledException &&
-                            !token.IsCancellationRequested &&
+                            !cancellationToken.IsCancellationRequested &&
                             !_lifetimeCancellation.IsCancellationRequested)
                         {
-                            throw new SharkException($"Timed out connecting to remote shark server {Remote}", ex);
+                            throw new SharkException($"Timed out connecting to remote shark server {Remote}.", ex);
                         }
 
                         Logger.LogWarning(ex, "Connect to remote shark server {Remote} failed", Remote);
@@ -151,22 +334,53 @@ namespace Shark.Client.Proxy
                     }
                 }
 
+                Interlocked.Increment(ref _pendingWaiters);
                 try
                 {
-                    await poolChangedTask.WaitAsync(waitCancellation.Token);
+                    await poolChangedTask.WaitAsync(waitCancellation.Token).ConfigureAwait(false);
                 }
                 catch (OperationCanceledException ex) when (
-                    !token.IsCancellationRequested &&
+                    !cancellationToken.IsCancellationRequested &&
                     !_lifetimeCancellation.IsCancellationRequested)
                 {
-                    throw new SharkException($"Timed out waiting for an available shark connection to {Remote}", ex);
+                    throw new SharkException($"Timed out waiting for an available shark connection to {Remote}.", ex);
+                }
+                finally
+                {
+                    Interlocked.Decrement(ref _pendingWaiters);
                 }
             }
         }
 
+        private ITunnelClient? FindLeastLoadedHealthyLocked()
+        {
+            ITunnelClient? best = null;
+            int minStreams = int.MaxValue;
+
+            foreach (var candidate in _sharks.Values)
+            {
+                if (candidate is ITunnelClient tunnel && tunnel.IsHealthy)
+                {
+                    int load = tunnel.ActiveStreamCount;
+                    if (load < minStreams)
+                    {
+                        minStreams = load;
+                        best = tunnel;
+                    }
+                }
+            }
+
+            return best;
+        }
+
+        private void OnTunnelClosed(ITunnelClient tunnel)
+        {
+            RetireShark(tunnel);
+        }
+
         protected bool PublishShark(ISharkClient shark)
         {
-            var added = false;
+            bool added = false;
             lock (_poolSync)
             {
                 if (_waitingCount > 0)
@@ -174,7 +388,7 @@ namespace Shark.Client.Proxy
                     _waitingCount--;
                 }
 
-                if (!Disposed && shark != null && shark.Initialized && shark.CanRead && !shark.Disposed)
+                if (!Disposed && shark is not null && shark.Initialized && shark.CanRead && !shark.Disposed)
                 {
                     added = _sharks.TryAdd(shark.Id, shark);
                 }
@@ -182,7 +396,7 @@ namespace Shark.Client.Proxy
 
             SignalPoolChanged();
 
-            if (!added)
+            if (!added && shark is not null)
             {
                 RetireShark(shark);
             }
@@ -190,17 +404,16 @@ namespace Shark.Client.Proxy
             return added;
         }
 
-        protected void AbandonPendingShark(ISharkClient shark)
+        protected void RetireShark(ISharkClient? shark)
         {
-            ReleasePendingShark();
-            RetireShark(shark);
-        }
-
-        protected void RetireShark(ISharkClient shark)
-        {
-            if (shark == null)
+            if (shark is null)
             {
                 return;
+            }
+
+            if (shark is ITunnelClient tunnel)
+            {
+                tunnel.TunnelClosed -= OnTunnelClosed;
             }
 
             lock (_poolSync)
@@ -211,23 +424,7 @@ namespace Shark.Client.Proxy
                 }
             }
 
-            var remoteClients = shark.RemoteClients?.Values.OfType<IProxyClient>().ToArray()
-                ?? [];
-
-            foreach (var remote in remoteClients)
-            {
-                _clients.TryRemove(remote.Id, out _);
-                try
-                {
-                    remote.Dispose();
-                }
-                catch (Exception ex)
-                {
-                    Logger.LogWarning(ex, "Failed to dispose proxy client {Id}", remote.Id);
-                }
-            }
-
-            DisposeShark(shark);
+            _ = DisposeSharkAsync(shark);
             SignalPoolChanged();
         }
 
@@ -240,16 +437,21 @@ namespace Shark.Client.Proxy
                     _waitingCount--;
                 }
             }
+
             SignalPoolChanged();
         }
 
-        private void DisposeShark(ISharkClient shark)
+        private async Task DisposeSharkAsync(ISharkClient shark)
         {
             try
             {
                 if (_sharkScopes.TryRemove(shark, out var scope))
                 {
-                    scope.Dispose();
+                    await scope.DisposeAsync().ConfigureAwait(false);
+                }
+                else if (shark is IAsyncDisposable asyncDisposable)
+                {
+                    await asyncDisposable.DisposeAsync().ConfigureAwait(false);
                 }
                 else
                 {
@@ -258,7 +460,7 @@ namespace Shark.Client.Proxy
             }
             catch (Exception ex)
             {
-                Logger.LogWarning(ex, "Failed to dispose shark client {Id}", shark.Id);
+                Logger.LogWarning(ex, "Failed to dispose shark tunnel {Id}", shark.Id);
             }
         }
 
@@ -270,6 +472,7 @@ namespace Shark.Client.Proxy
                 signal = _poolChanged;
                 _poolChanged = CreatePoolSignal();
             }
+
             signal.TrySetResult(true);
         }
 
@@ -280,141 +483,68 @@ namespace Shark.Client.Proxy
 
         public abstract Task Start(CancellationToken token);
 
-        protected Task StartSharkLoop(ISharkClient shark)
+        public async ValueTask DisposeAsync()
         {
-            return Task.Run(async () =>
-            {
-                var taskMap = new Dictionary<int, Task<bool>>();
-                try
-                {
-                    while (shark.CanRead)
-                    {
-                        var block = await shark.ReadBlock();
-                        shark.DecryptBlock(ref block);
-                        if (block.Type == BlockType.DISCONNECT)
-                        {
-                            var idData = Encoding.UTF8.GetString(block.Data.Span);
-                            var ids = JsonSerializer.Deserialize<List<int>>(idData);
-                            if (Logger.IsEnabled(LogLevel.Debug))
-                            {
-                                Logger.LogDebug("Remote request disconnect {Ids}", idData);
-                            }
-                            foreach (var id in ids)
-                            {
-                                shark.RemoteClients.Remove(id);
-                                taskMap.Remove(id);
-
-                                if (_clients.TryRemove(id, out var item))
-                                {
-                                    item.Dispose();
-                                    if (item.Logger.IsEnabled(LogLevel.Debug))
-                                    {
-                                        item.Logger.LogDebug("Disconnected {Id}", id);
-                                    }
-                                }
-                                else
-                                {
-                                    if (Logger.IsEnabled(LogLevel.Debug))
-                                    {
-                                        Logger.LogDebug("Remote request disconnect failed {Id}", id);
-                                    }
-                                }
-                            }
-                            continue;
-                        }
-
-                        if (_clients.TryGetValue(block.Id, out var client))
-                        {
-                            Task<bool> task;
-                            if (taskMap.TryGetValue(block.Id, out var previous))
-                            {
-                                task = ContinueClientProcessing(previous, client, block);
-                            }
-                            else
-                            {
-                                task = ProcessClientBlock(client, block);
-                            }
-
-                            taskMap[block.Id] = task;
-                        }
-                        else
-                        {
-                            taskMap.Remove(block.Id);
-                        }
-                    }
-                }
-                catch (Exception ex)
-                {
-                    Logger.LogError(ex, "Shark error");
-                }
-                finally
-                {
-                    taskMap.Clear();
-                    RetireShark(shark);
-                }
-            });
-        }
-
-        private async Task<bool> ContinueClientProcessing(
-            Task<bool> previous,
-            IProxyClient client,
-            BlockData block)
-        {
-            try
-            {
-                if (!await previous)
-                {
-                    return false;
-                }
-            }
-            catch (Exception ex)
-            {
-                client.Logger.LogError(ex, "Previous proxy operation failed for {Id}", client.Id);
-                CleanupClient(client);
-                return false;
-            }
-
-            return await ProcessClientBlock(client, block);
-        }
-
-        private async Task<bool> ProcessClientBlock(IProxyClient client, BlockData block)
-        {
-            try
-            {
-                var success = await client.ProcessSharkData(block);
-                if (!success)
-                {
-                    CleanupClient(client);
-                }
-                return success;
-            }
-            catch (Exception ex)
-            {
-                client.Logger.LogError(ex, "Proxy operation failed for {Id}", client.Id);
-                CleanupClient(client);
-                return false;
-            }
-        }
-
-        private void CleanupClient(IProxyClient client)
-        {
-            if (client == null || client.Disposed)
+            if (Interlocked.Exchange(ref _disposeState, 1) != 0)
             {
                 return;
             }
 
-            RemoveClient(client);
-            client.Dispose();
+            _lifetimeCancellation.Cancel();
+            SignalPoolChanged();
+
+            foreach (var clientPair in _clients)
+            {
+                if (_clients.TryRemove(clientPair.Key, out var client))
+                {
+                    try
+                    {
+                        client.Dispose();
+                    }
+                    catch
+                    {
+                    }
+                }
+            }
+
+            var disposeTasks = new List<Task>();
+            foreach (var sharkPair in _sharks)
+            {
+                if (_sharks.TryRemove(sharkPair.Key, out var shark))
+                {
+                    if (shark is ITunnelClient tunnel)
+                    {
+                        tunnel.TunnelClosed -= OnTunnelClosed;
+                    }
+                    disposeTasks.Add(DisposeSharkAsync(shark));
+                }
+            }
+
+            foreach (var shark in _sharkScopes.Keys)
+            {
+                disposeTasks.Add(DisposeSharkAsync(shark));
+            }
+
+            if (disposeTasks.Count > 0)
+            {
+                try
+                {
+                    await Task.WhenAll(disposeTasks).ConfigureAwait(false);
+                }
+                catch
+                {
+                }
+            }
+
+            lock (_poolSync)
+            {
+                _waitingCount = 0;
+            }
+
+            _lifetimeCancellation.Dispose();
+            GC.SuppressFinalize(this);
         }
 
-        protected void OnClientRemoteDisconnected(ISocketClient client)
-        {
-            var proxyClient = client as IProxyClient;
-            RemoveClient(proxyClient);
-            client.Dispose();
-        }
-
-        #region IDisposable Support
         protected virtual void Dispose(bool disposing)
         {
             if (Interlocked.Exchange(ref _disposeState, 1) != 0)
@@ -427,21 +557,35 @@ namespace Shark.Client.Proxy
                 _lifetimeCancellation.Cancel();
                 SignalPoolChanged();
 
-                foreach (var clientPair in _clients.ToArray())
+                foreach (var clientPair in _clients)
                 {
-                    clientPair.Value.Dispose();
+                    if (_clients.TryRemove(clientPair.Key, out var client))
+                    {
+                        try
+                        {
+                            client.Dispose();
+                        }
+                        catch
+                        {
+                        }
+                    }
                 }
-                _clients.Clear();
 
-                foreach (var sharkPair in _sharks.ToArray())
+                foreach (var sharkPair in _sharks)
                 {
-                    RetireShark(sharkPair.Value);
+                    if (_sharks.TryRemove(sharkPair.Key, out var shark))
+                    {
+                        if (shark is ITunnelClient tunnel)
+                        {
+                            tunnel.TunnelClosed -= OnTunnelClosed;
+                        }
+                        _ = DisposeSharkAsync(shark);
+                    }
                 }
-                _sharks.Clear();
 
-                foreach (var shark in _sharkScopes.Keys.ToArray())
+                foreach (var shark in _sharkScopes.Keys)
                 {
-                    DisposeShark(shark);
+                    _ = DisposeSharkAsync(shark);
                 }
 
                 lock (_poolSync)
@@ -458,11 +602,5 @@ namespace Shark.Client.Proxy
             Dispose(true);
             GC.SuppressFinalize(this);
         }
-
-        ~ProxyServer()
-        {
-            Dispose(false);
-        }
-        #endregion
     }
 }

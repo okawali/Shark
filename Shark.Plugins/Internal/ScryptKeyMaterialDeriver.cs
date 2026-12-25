@@ -1,29 +1,68 @@
 using Norgerman.Cryptography.Scrypt;
 using Shark.Security.Crypto;
 using System;
+using System.Buffers;
+using System.Buffers.Binary;
+using System.Runtime.CompilerServices;
+using System.Security.Cryptography;
 
 namespace Shark.Plugins.Internal
 {
-    class ScryptKeyMaterialDeriver : IKeyMaterialDeriver
+    /// <summary>
+    /// RFC 7914 Scrypt <see cref="IKeyMaterialDeriver"/> (<c>"scrypt"</c>, N=1024, r=8, p=1)
+    /// backed by <c>Norgerman.Cryptography.Scrypt</c> with domain-separated <c>salt + info</c> framing.
+    /// </summary>
+    [SkipLocalsInit]
+    public sealed class ScryptKeyMaterialDeriver : IKeyMaterialDeriver
     {
-        private const int DerivationSeedSize = 16;
+        public const int DefaultCostN = 1024;
+        public const int DefaultBlockSizeR = 8;
+        public const int DefaultParallelismP = 1;
 
-        public SymmetricKeyMaterial Derive(ReadOnlySpan<byte> password, CipherRequirements requirements)
+        public string Name => "scrypt";
+
+        public void DeriveKey(
+            ReadOnlySpan<byte> ikm,
+            ReadOnlySpan<byte> salt,
+            ReadOnlySpan<byte> info,
+            Span<byte> destination)
         {
-            var derivationSeed = ScryptUtil.Scrypt(password, password, 256, 8, 16, DerivationSeedSize);
-            var key = ScryptUtil.Scrypt(password, derivationSeed, 512, 8, 16, requirements.KeySize);
-
-            return new SymmetricKeyMaterial()
+            if (destination.IsEmpty)
             {
-                Key = key
-            };
+                return;
+            }
 
-        }
+            int combinedLen = checked(8 + salt.Length + info.Length);
+            byte[] rentedSalt = ArrayPool<byte>.Shared.Rent(combinedLen);
+            byte[]? derived = null;
+            try
+            {
+                var combinedSalt = rentedSalt.AsSpan(0, combinedLen);
+                BinaryPrimitives.WriteInt32LittleEndian(combinedSalt[0..4], salt.Length);
+                salt.CopyTo(combinedSalt.Slice(4, salt.Length));
+                BinaryPrimitives.WriteInt32LittleEndian(combinedSalt.Slice(4 + salt.Length, 4), info.Length);
+                info.CopyTo(combinedSalt.Slice(8 + salt.Length, info.Length));
 
+                derived = ScryptUtil.Scrypt(
+                    ikm,
+                    combinedSalt,
+                    DefaultCostN,
+                    DefaultBlockSizeR,
+                    DefaultParallelismP,
+                    destination.Length);
 
-        public void Dispose()
-        {
-            
+                derived.CopyTo(destination);
+            }
+            finally
+            {
+                if (derived is not null)
+                {
+                    CryptographicOperations.ZeroMemory(derived);
+                }
+
+                CryptographicOperations.ZeroMemory(rentedSalt.AsSpan(0, combinedLen));
+                ArrayPool<byte>.Shared.Return(rentedSalt);
+            }
         }
     }
 }

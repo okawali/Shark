@@ -2,116 +2,219 @@ using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 using Shark.Constants;
+using Shark.DependencyInjection.Extensions;
+using Shark.Net.Transport;
 using Shark.Options;
 using System;
 using System.Net;
-using System.Net.Sockets;
 using System.Threading;
 using System.Threading.Tasks;
 
 namespace Shark.Server.Net.Internal
 {
-    internal class DefaultSharkServer(
-        IServiceProvider serviceProvider,
-        ILogger<DefaultSharkServer> logger,
-        IOptions<BindingOptions> bindingOptions) : SharkServer
+    internal sealed class DefaultSharkServer : SharkServer, IAsyncDisposable
     {
-        private readonly IOptions<BindingOptions> _bindingOptions = bindingOptions;
-        private TcpListener _listener;
+        private readonly TaskCompletionSource _readyTcs = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private ITransportListener? _listener;
+        private string _transportName = SharkDefaults.DefaultTransportName;
+        private int _listenerDisposed;
 
-        public override ILogger Logger { get; } = logger;
-        public override IServiceProvider ServiceProvider { get; } = serviceProvider;
+        public override ILogger Logger { get; }
+        public override IServiceProvider ServiceProvider { get; }
+        internal EndPoint? LocalEndPoint => _listener?.LocalEndPoint;
+        internal Task ReadyTask => _readyTcs.Task;
+        internal string TransportName => _transportName;
 
-        private void Bind(IPEndPoint endPoint)
+        public DefaultSharkServer(
+            IServiceProvider serviceProvider,
+            ILogger<DefaultSharkServer> logger,
+            IOptions<BindingOptions> bindingOptions)
+            : base(bindingOptions?.Value)
         {
-            _listener = new TcpListener(endPoint);
-            if (endPoint.Address.Equals(IPAddress.IPv6Any))
-            {
-                _listener.Server.DualMode = true;
-            }
+            ArgumentNullException.ThrowIfNull(serviceProvider);
+            ArgumentNullException.ThrowIfNull(logger);
+            ArgumentNullException.ThrowIfNull(bindingOptions);
+
+            ServiceProvider = serviceProvider;
+            Logger = logger;
         }
 
         public override async Task Start(CancellationToken token)
         {
-            Bind(_bindingOptions.Value.EndPoint);
-            _listener.Start(_bindingOptions.Value.Backlog);
+            BindingOptions.Validate();
+
+            ITransport transport;
+            ITransportListener listener;
+            try
+            {
+                using (var resolveScope = ServiceProvider.CreateScope())
+                {
+                    transport = resolveScope.ServiceProvider.GetByName<ITransport>(BindingOptions.Transport);
+                }
+
+                _transportName = transport.Name;
+                listener = await transport.ListenAsync(BindingOptions, token).ConfigureAwait(false);
+                _listener = listener;
+                _readyTcs.TrySetResult();
+            }
+            catch (Exception ex)
+            {
+                _readyTcs.TrySetException(ex);
+                throw;
+            }
+
             if (Logger.IsEnabled(LogLevel.Information))
             {
                 Logger.LogInformation(
-                    "Server started, listening on {Endpoint}, backlog: {Backlog}",
-                    _listener.LocalEndpoint,
-                    _bindingOptions.Value.Backlog);
+                    "Shark server started (transport={Transport}, nativeMux={NativeMux}), listening on {Endpoint}, backlog: {Backlog}, maxConnections: {MaxConnections}",
+                    transport.Name,
+                    transport.SupportsNativeStreamMultiplexing,
+                    listener.LocalEndPoint,
+                    BindingOptions.Backlog,
+                    BindingOptions.MaxConnections);
             }
 
             try
             {
                 while (!token.IsCancellationRequested)
                 {
-                    TcpClient tcpClient = null;
-                    IServiceScope scope = null;
-                    DefaultSharkClient sharkClient = null;
+                    bool acquiredSlot = false;
+                    ITransportConnection? connection = null;
+                    IServiceScope? scope = null;
+                    SharkClient? sharkClient = null;
 
                     try
                     {
-                        tcpClient = await _listener.AcceptTcpClientAsync(token);
-                        ConfigureKeepAlive(tcpClient.Client);
+                        acquiredSlot = await AcquireConnectionSlotAsync(token).ConfigureAwait(false);
+                        connection = await listener.AcceptAsync(token).ConfigureAwait(false);
 
                         scope = ServiceProvider.CreateScope();
-                        sharkClient = ActivatorUtilities.CreateInstance<DefaultSharkClient>(
-                            scope.ServiceProvider,
-                            tcpClient,
-                            this,
-                            token);
+                        sharkClient = connection.SupportsNativeStreamMultiplexing
+                            ? ActivatorUtilities.CreateInstance<MuxSharkClient>(
+                                scope.ServiceProvider,
+                                connection,
+                                transport.Name,
+                                this,
+                                BindingOptions,
+                                token)
+                            : ActivatorUtilities.CreateInstance<DefaultSharkClient>(
+                                scope.ServiceProvider,
+                                connection,
+                                transport.Name,
+                                this,
+                                BindingOptions,
+                                token);
 
-                        OnClientConnect(sharkClient, scope);
+                        OnClientConnect(sharkClient, scope, holdsConnectionSlot: acquiredSlot);
 
-                        tcpClient = null;
+                        acquiredSlot = false;
+                        connection = null;
                         scope = null;
                         sharkClient = null;
                     }
                     catch (OperationCanceledException) when (token.IsCancellationRequested)
                     {
-                        sharkClient?.Dispose();
-                        scope?.Dispose();
-                        tcpClient?.Dispose();
+                        await CleanupUnregisteredAcceptAsync(sharkClient, scope, connection, acquiredSlot)
+                            .ConfigureAwait(false);
                         break;
                     }
                     catch (Exception ex)
                     {
-                        Logger.LogError(ex, "Failed to initialize an accepted shark client");
-                        sharkClient?.Dispose();
-                        scope?.Dispose();
-                        tcpClient?.Dispose();
+                        Logger.LogError(ex, "Failed to initialize an accepted shark client (transport={Transport})", transport.Name);
+                        await CleanupUnregisteredAcceptAsync(sharkClient, scope, connection, acquiredSlot)
+                            .ConfigureAwait(false);
                     }
                 }
             }
             finally
             {
-                _listener.Stop();
+                await DisposeListenerAsync().ConfigureAwait(false);
             }
         }
 
-        private void ConfigureKeepAlive(Socket socket)
+        private async ValueTask CleanupUnregisteredAcceptAsync(
+            SharkClient? sharkClient,
+            IServiceScope? scope,
+            ITransportConnection? connection,
+            bool acquiredSlot)
         {
-            var seconds = Math.Max(1, (int)SharkDefaults.MaxWaitTime.TotalSeconds);
-            try
+            if (sharkClient is not null)
             {
-                socket.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.KeepAlive, true);
-                socket.SetSocketOption(SocketOptionLevel.Tcp, SocketOptionName.TcpKeepAliveTime, seconds);
-                socket.SetSocketOption(SocketOptionLevel.Tcp, SocketOptionName.TcpKeepAliveInterval, Math.Max(1, seconds / 3));
-                socket.SetSocketOption(SocketOptionLevel.Tcp, SocketOptionName.TcpKeepAliveRetryCount, 3);
-            }
-            catch (Exception ex)
-            {
-                Logger.LogWarning(ex, "Failed to configure TCP keepalive; platform defaults will be used");
                 try
                 {
-                    socket.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.KeepAlive, true);
+                    await sharkClient.CloseTransportAsync().ConfigureAwait(false);
                 }
-                catch (Exception)
+                catch
+                {
+                }
+
+                sharkClient.Dispose();
+            }
+            else if (connection is not null)
+            {
+                try
+                {
+                    await connection.DisposeAsync().ConfigureAwait(false);
+                }
+                catch
                 {
                 }
             }
+
+            scope?.Dispose();
+            if (acquiredSlot)
+            {
+                ReleaseConnectionSlot();
+            }
+        }
+
+        private async ValueTask DisposeListenerAsync()
+        {
+            if (Interlocked.Exchange(ref _listenerDisposed, 1) != 0)
+            {
+                return;
+            }
+
+            var listener = _listener;
+            if (listener is not null)
+            {
+                try
+                {
+                    await listener.DisposeAsync().ConfigureAwait(false);
+                }
+                catch (Exception ex)
+                {
+                    Logger.LogWarning(ex, "Failed to dispose transport listener");
+                }
+            }
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing && Interlocked.Exchange(ref _listenerDisposed, 1) == 0)
+            {
+                var listener = _listener;
+                if (listener is not null)
+                {
+                    try
+                    {
+                        listener.DisposeAsync().AsTask().GetAwaiter().GetResult();
+                    }
+                    catch (Exception ex)
+                    {
+                        Logger.LogWarning(ex, "Failed to synchronously dispose transport listener");
+                    }
+                }
+            }
+
+            base.Dispose(disposing);
+        }
+
+        public async ValueTask DisposeAsync()
+        {
+            await DisposeListenerAsync().ConfigureAwait(false);
+            base.Dispose(true);
+            GC.SuppressFinalize(this);
         }
     }
 }

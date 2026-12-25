@@ -1,523 +1,1302 @@
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Options;
+using Shark.Client.Net;
 using Shark.Constants;
 using Shark.Data;
 using Shark.DependencyInjection.Extensions;
 using Shark.Net;
+using Shark.Net.Transport;
+using Shark.Options;
 using Shark.Security.Authentication;
 using Shark.Security.Crypto;
+using Shark.Security.Handshake;
 using Shark.Utils;
 using System;
+using System.Buffers;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
+using System.IO;
 using System.Net;
-using System.Net.Sockets;
-using System.Text;
+using System.Runtime.CompilerServices;
+using System.Security.Cryptography;
 using System.Text.Json;
 using System.Threading;
+using System.Threading.Channels;
 using System.Threading.Tasks;
 
 namespace Shark.Client
 {
-    public class SharkClient : ISharkClient
+    /// <summary>
+    /// Unified, transport-agnostic Shark v9 tunnel client backed by a pluggable <see cref="ITransport"/>
+    /// (built-in <c>"tcp"</c>, <c>Shark.Quic</c> <c>"quic"</c>, or any third-party transport plugin).
+    /// Supports both single-stream framed AEAD multiplexing (with 0-RTT <c>ZeroRttConnectPayload</c>,
+    /// bounded per-stream channels, and event-driven <c>DISCONNECT</c> batching) and native multi-stream
+    /// transports (with 0-RTT Control Stream 0 channel-bound handshake + immediate per-flow <see cref="MuxStreamProtocol"/> streams).
+    /// </summary>
+    [SkipLocalsInit]
+    public class SharkClient : ITunnelClient
     {
+        private readonly ProxyRemoteOptions _remoteOptions;
+        private readonly ITransport _transport;
         private readonly TimeSpan _maxWaitTime;
-        private readonly TcpClient _tcp;
-        private readonly SemaphoreSlim _writeSemaphore;
-        private NetworkStream _stream;
-        public IDictionary<int, ISocketClient> RemoteClients { private set; get; }
-        public ConcurrentQueue<int> DisconnectQueue { get; private set; }
-        public int Id { private set; get; }
-        public bool Initialized { get; private set; }
-        public ILogger Logger { get; }
-        public ISymmetricCipher Cipher { get; }
-        public bool CanRead => !Disposed && !_lifetimeCancellation.IsCancellationRequested;
-        public bool Disposed { private set; get; }
-        public IServiceProvider ServiceProvider { get; }
-
-#pragma warning disable CS0067
-        public event Action<ISocketClient> RemoteDisconnected;
-#pragma warning restore CS0067
-
-        private readonly CancellationTokenSource _lifetimeCancellation;
-        private readonly Lock _syncRoot;
-        private readonly Timer _disconnectTimer;
-        private readonly Timer _closeTimer;
+        private readonly TimeSpan _handshakeTimeout;
+        private readonly TimeSpan _connectTimeout;
+        private readonly SemaphoreSlim _writeSemaphore = new(1, 1);
+        private readonly CancellationTokenSource _lifetimeCancellation = new();
+        private readonly Channel<int> _disconnectChannel;
+        private readonly ConcurrentDictionary<int, ISocketClient> _remoteClients = new();
+        private readonly ConcurrentDictionary<int, TcpTunnelStream> _streams = new();
+        private readonly Lock _stateLock = new();
         private readonly IKeyMaterialDeriver _keyMaterialDeriver;
         private readonly IAuthenticator _authenticator;
-        private int _closeTimerStarted;
-        private int _disconnectCallbackRunning;
+        private readonly ClientZeroRttSessionCache? _zeroRttCache;
+
+        private ITransportConnection? _connection;
+        private ITransportStream? _primaryStream; // Single stream on TCP, or Control Stream 0 on native-mux transports
+        private TunnelCipherSession? _cipherSession;
+        private string? _serverCacheKey;
+        private Task? _disconnectLoopTask;
+        private Task? _readLoopTask;
+        private Task? _idleMonitorTask;
+
+        private int _activeLeases;
+        private long _idleDeadlineTicks;
+        private int _closing;
         private int _transportAborted;
+        private int _tunnelClosedNotified;
+        private int _disposeState;
+        private int _resourcesDisposed;
 
-        public SharkClient(IServiceProvider serviceProvider,
-            ILogger<SharkClient> logger
-           )
+        public IDictionary<int, ISocketClient> RemoteClients => _remoteClients;
+        public string TransportName => _transport.Name;
+        public bool SupportsNativeStreamMultiplexing => _connection?.SupportsNativeStreamMultiplexing ?? _transport.SupportsNativeStreamMultiplexing;
+        public int Id { get; private set; }
+        public bool Initialized { get; private set; }
+        public ILogger Logger { get; }
+        public IServiceProvider ServiceProvider { get; }
+        public bool Disposed => Volatile.Read(ref _disposeState) != 0;
+        public bool CanRead => !Disposed && !_lifetimeCancellation.IsCancellationRequested && Volatile.Read(ref _transportAborted) == 0;
+        public int ActiveStreamCount => Volatile.Read(ref _activeLeases);
+        public bool IsHealthy => Initialized && CanRead && Volatile.Read(ref _closing) == 0;
+
+#pragma warning disable CS0067
+        public event Action<ISocketClient>? RemoteDisconnected;
+#pragma warning restore CS0067
+
+        event Action<ITunnelClient>? ITunnelClient.TunnelClosed
         {
-            var tcp = new TcpClient(AddressFamily.InterNetworkV6);
-            var configure = serviceProvider.GetService<IConfiguration>();
-            tcp.Client.DualMode = true;
+            add => _tunnelClosed += value;
+            remove => _tunnelClosed -= value;
+        }
 
-            _tcp = tcp;
-            Id = RandomIdGenerator.NewId();
+        private event Action<ITunnelClient>? _tunnelClosed;
+
+        public SharkClient(IServiceProvider serviceProvider, ILogger<SharkClient> logger)
+        {
+            ArgumentNullException.ThrowIfNull(serviceProvider);
+            ArgumentNullException.ThrowIfNull(logger);
+
             ServiceProvider = serviceProvider;
-            RemoteClients = new ConcurrentDictionary<int, ISocketClient>();
-            DisconnectQueue = new ConcurrentQueue<int>();
-            _writeSemaphore = new SemaphoreSlim(1, 1);
-            _lifetimeCancellation = new CancellationTokenSource();
-            _syncRoot = new Lock();
-            _disconnectTimer = new Timer(OnDisconnectTimeout, null, 2000, 2000);
-            _closeTimer = new Timer(OnCloseTimeout, null, Timeout.Infinite, Timeout.Infinite);
-            _closeTimerStarted = 0;
-            _disconnectCallbackRunning = 0;
-            _transportAborted = 0;
             Logger = logger;
-            Initialized = false;
+            Id = RandomIdGenerator.NewId();
 
-            Cipher = serviceProvider.GetByConfiguration<ISymmetricCipher>();
+            _disconnectChannel = Channel.CreateUnbounded<int>(new UnboundedChannelOptions
+            {
+                SingleReader = true,
+                SingleWriter = false
+            });
+
+            _remoteOptions = serviceProvider.GetService<IOptions<ProxyRemoteOptions>>()?.Value ?? new ProxyRemoteOptions();
+            _transport = serviceProvider.GetByName<ITransport>(_remoteOptions.Transport);
             _keyMaterialDeriver = serviceProvider.GetByConfiguration<IKeyMaterialDeriver>();
             _authenticator = serviceProvider.GetByConfiguration<IAuthenticator>();
+            _zeroRttCache = serviceProvider.GetService<ClientZeroRttSessionCache>();
 
-            if (!int.TryParse(configure?["client:maxWaitTime"], out var seconds) || seconds <= 0)
+            var configuration = serviceProvider.GetService<IConfiguration>();
+            int maxWaitSeconds = _remoteOptions.MaxWaitTimeSeconds;
+            if (maxWaitSeconds <= 0)
             {
-                seconds = (int)SharkDefaults.MaxWaitTime.TotalSeconds;
+                if (!int.TryParse(configuration?["shark:maxWaitTime"] ?? configuration?["client:maxWaitTime"], out maxWaitSeconds)
+                    || maxWaitSeconds <= 0)
+                {
+                    maxWaitSeconds = SharkDefaults.DefaultMaxWaitTime / 1000;
+                }
             }
-            _maxWaitTime = TimeSpan.FromSeconds(seconds);
-            ConfigureKeepAlive(tcp.Client, seconds);
+
+            int handshakeSeconds = _remoteOptions.HandshakeTimeoutSeconds > 0
+                ? _remoteOptions.HandshakeTimeoutSeconds
+                : SharkDefaults.DefaultHandshakeTimeout / 1000;
+
+            _maxWaitTime = TimeSpan.FromSeconds(maxWaitSeconds);
+            _handshakeTimeout = TimeSpan.FromSeconds(handshakeSeconds);
+            _connectTimeout = TimeSpan.FromSeconds(Math.Max(handshakeSeconds, Math.Min(SharkDefaults.DefaultConnectTimeout / 1000, maxWaitSeconds)));
         }
 
-        public void ConfigureCipher(ReadOnlySpan<byte> password)
-        {
-            Cipher.Initialize(_keyMaterialDeriver.Derive(password, Cipher.Requirements));
-        }
+        private ISymmetricCipher CreateTransientCipher() => ServiceProvider.GetByConfiguration<ISymmetricCipher>();
 
-        public void EncryptBlock(ref BlockData block)
+        private string BuildServerCacheKey(HostData remote)
+            => $"{_transport.Name.Trim().ToLowerInvariant()}://{remote.Address.Trim().ToLowerInvariant()}:{remote.Port}";
+
+        private string EffectiveServerCacheKey => _serverCacheKey ?? BuildServerCacheKey(_remoteOptions.Remote);
+
+        public bool TryAcquireLease()
         {
-            var cipher = Cipher;
-            if (cipher != null)
+            lock (_stateLock)
             {
-                var result = new byte[cipher.GetCiphertextLength(block.Data.Length)];
-                int written = cipher.Encrypt(block.Data.Span, result);
-                block.Data = result.AsMemory(0, written);
+                if (Disposed || !Initialized || !CanRead || _closing != 0)
+                {
+                    return false;
+                }
+
+                _activeLeases++;
+                _idleDeadlineTicks = 0;
+                return true;
             }
         }
 
-        public void EncryptBlock(ref BlockData block, ReadOnlySpan<byte> plaintext)
+        public void ReleaseLease()
         {
-            var cipher = Cipher;
-            if (cipher == null)
+            lock (_stateLock)
             {
-                block.Data = plaintext.ToArray();
+                if (_activeLeases > 0)
+                {
+                    _activeLeases--;
+                }
+
+                if (_activeLeases == 0 && !Disposed && _closing == 0)
+                {
+                    _idleDeadlineTicks = Environment.TickCount64 + (long)_maxWaitTime.TotalMilliseconds;
+                }
+            }
+        }
+
+        public async Task ConnectAndAuthenticateAsync(HostData remote, CancellationToken cancellationToken = default)
+        {
+            ArgumentNullException.ThrowIfNull(remote);
+
+            await ConnectToAsync(0, remote.Address, remote.Port, RemoteType.Tcp, cancellationToken).ConfigureAwait(false);
+            await AuthAsync(cancellationToken).ConfigureAwait(false);
+
+            StartRuntimeLoops();
+        }
+
+        async Task<TunnelOpenResult> ITunnelClient.ConnectAndOpenFirstStreamAsync(
+            HostData remote,
+            int streamId,
+            HostData target,
+            TimeSpan connectTimeout,
+            Action<ITunnelClient>? onAuthenticated,
+            CancellationToken cancellationToken)
+        {
+            ArgumentNullException.ThrowIfNull(remote);
+            ArgumentNullException.ThrowIfNull(target);
+            target.Validate();
+
+            await ConnectToAsync(0, remote.Address, remote.Port, RemoteType.Tcp, cancellationToken).ConfigureAwait(false);
+
+            if (_connection!.SupportsNativeStreamMultiplexing)
+            {
+                return await ConnectAndOpenFirstMuxStreamAsync(
+                    streamId,
+                    target,
+                    connectTimeout,
+                    onAuthenticated,
+                    cancellationToken).ConfigureAwait(false);
+            }
+
+            return await ConnectAndOpenFirstFramedStreamAsync(
+                streamId,
+                target,
+                connectTimeout,
+                onAuthenticated,
+                cancellationToken).ConfigureAwait(false);
+        }
+
+        private async Task<TunnelOpenResult> ConnectAndOpenFirstFramedStreamAsync(
+            int streamId,
+            HostData target,
+            TimeSpan connectTimeout,
+            Action<ITunnelClient>? onAuthenticated,
+            CancellationToken cancellationToken)
+        {
+            ISymmetricCipher? sendCipher = null;
+            ISymmetricCipher? receiveCipher = null;
+            TcpTunnelStream? firstStream = null;
+            bool zeroRttAccepted;
+
+            try
+            {
+                await EnsurePrimaryStreamAsync(cancellationToken).ConfigureAwait(false);
+                (sendCipher, receiveCipher) = ServiceProvider.CreateCipherPair();
+
+                string cacheKey = EffectiveServerCacheKey;
+                bool canZeroRtt = SharkHandshake.CanAttemptZeroRtt(_authenticator, _zeroRttCache, cacheKey);
+                byte[] earlyPayload = canZeroRtt
+                    ? ZeroRttConnectPayload.Encode(streamId, target)
+                    : [];
+
+                // Register the stream BEFORE the handshake completes so 0-RTT CONNECTED/DATA frames can never race.
+                firstStream = new TcpTunnelStream(this, streamId, target.Type);
+                if (!_streams.TryAdd(streamId, firstStream))
+                {
+                    throw new SharkException($"Duplicate stream id {streamId} on tunnel {Id}.");
+                }
+
+                using var handshakeCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, _lifetimeCancellation.Token);
+                handshakeCts.CancelAfter(_handshakeTimeout);
+
+                using var result = await SharkHandshake.ExecuteClientAsync(
+                    _primaryStream!.AsStream(),
+                    Id,
+                    _authenticator,
+                    _keyMaterialDeriver,
+                    sendCipher.Name,
+                    sendCipher.KeySize,
+                    sendCipher.NonceSize,
+                    channelBinding: _connection!.ChannelBinding,
+                    enableZeroRtt: canZeroRtt,
+                    earlyData: earlyPayload,
+                    cipherFactory: CreateTransientCipher,
+                    zeroRttCache: _zeroRttCache,
+                    serverCacheKey: cacheKey,
+                    cancellationToken: handshakeCts.Token).ConfigureAwait(false);
+
+                Id = result.SessionId;
+                _cipherSession = result.Keys.CreateClientSession(sendCipher, receiveCipher);
+                sendCipher = null;
+                receiveCipher = null;
+                zeroRttAccepted = result.ZeroRttAccepted;
+                Initialized = true;
+
+                if (Logger.IsEnabled(LogLevel.Information))
+                {
+                    Logger.LogInformation(
+                        "Tunnel {Id} ({Transport}) authenticated (cipher={Cipher}, auth={Auth}, 0-RTT={ZeroRtt})",
+                        Id,
+                        TransportName,
+                        result.CipherName,
+                        result.AuthenticatorName,
+                        zeroRttAccepted);
+                }
+
+                StartRuntimeLoops();
+            }
+            catch (OperationCanceledException ex) when (!cancellationToken.IsCancellationRequested && !_lifetimeCancellation.IsCancellationRequested)
+            {
+                sendCipher?.Dispose();
+                receiveCipher?.Dispose();
+                firstStream?.CloseLocal(sendDisconnect: false);
+                AbortTransport(MuxErrorCodes.AuthFailed);
+                throw new TunnelTransportException($"Shark handshake timed out after {_handshakeTimeout}.", ex);
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException || !cancellationToken.IsCancellationRequested)
+            {
+                sendCipher?.Dispose();
+                receiveCipher?.Dispose();
+                firstStream?.CloseLocal(sendDisconnect: false);
+                AbortTransport(MuxErrorCodes.AuthFailed);
+                throw new TunnelTransportException($"Shark handshake failed: {ex.Message}", ex);
+            }
+            catch
+            {
+                sendCipher?.Dispose();
+                receiveCipher?.Dispose();
+                firstStream?.CloseLocal(sendDisconnect: false);
+                AbortTransport(MuxErrorCodes.AuthFailed);
+                throw;
+            }
+
+            // Publish authenticated tunnel to pool immediately (caller holds the first lease).
+            onAuthenticated?.Invoke(this);
+
+            // If 0-RTT was not attempted or fell back to 1-RTT (e.g. cold 'none' auth or rotated ticket),
+            // transparently send CONNECT over the newly authenticated tunnel.
+            if (!zeroRttAccepted)
+            {
+                try
+                {
+                    await ProxyToAsync(streamId, target, cancellationToken).ConfigureAwait(false);
+                }
+                catch (Exception ex) when (ex is not OperationCanceledException || !cancellationToken.IsCancellationRequested)
+                {
+                    firstStream.CloseLocal(sendDisconnect: false);
+                    AbortTransport(MuxErrorCodes.ProtocolError);
+                    throw new TunnelTransportException($"Failed to send CONNECT for stream {streamId} on tunnel {Id}.", ex);
+                }
+                catch
+                {
+                    firstStream.CloseLocal(sendDisconnect: false);
+                    throw;
+                }
+            }
+
+            return await AwaitFramedStreamConnectAsync(firstStream, connectTimeout, cancellationToken).ConfigureAwait(false);
+        }
+
+        private async Task<TunnelOpenResult> ConnectAndOpenFirstMuxStreamAsync(
+            int streamId,
+            HostData target,
+            TimeSpan connectTimeout,
+            Action<ITunnelClient>? onAuthenticated,
+            CancellationToken cancellationToken)
+        {
+            ITransportStream? earlyDataStream = null;
+            bool zeroRttAccepted;
+
+            try
+            {
+                await EnsurePrimaryStreamAsync(cancellationToken).ConfigureAwait(false);
+
+                string cipherName;
+                int cipherKeySize;
+                int cipherNonceSize;
+                using (var probeCipher = ServiceProvider.GetByConfiguration<ISymmetricCipher>())
+                {
+                    cipherName = probeCipher.Name;
+                    cipherKeySize = probeCipher.KeySize;
+                    cipherNonceSize = probeCipher.NonceSize;
+                }
+
+                string cacheKey = EffectiveServerCacheKey;
+                using var handshakeCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, _lifetimeCancellation.Token);
+                handshakeCts.CancelAfter(_handshakeTimeout);
+
+                using var pending = await SharkHandshake.BeginClientZeroRttAsync(
+                    _primaryStream!.AsStream(),
+                    Id,
+                    _authenticator,
+                    _keyMaterialDeriver,
+                    cipherName,
+                    cipherKeySize,
+                    cipherNonceSize,
+                    channelBinding: _connection!.ChannelBinding,
+                    enableZeroRtt: true,
+                    earlyData: ReadOnlyMemory<byte>.Empty,
+                    cipherFactory: CreateTransientCipher,
+                    zeroRttCache: _zeroRttCache,
+                    serverCacheKey: cacheKey,
+                    cancellationToken: handshakeCts.Token).ConfigureAwait(false);
+
+                // True 0-RTT on native-multiplexed transports: immediately open Data Stream 4 and write
+                // the CONNECT request in the very same first flight before waiting 1 RTT for SERVER_HELLO!
+                if (pending.SentZeroRtt)
+                {
+                    earlyDataStream = await _connection.OpenStreamAsync(handshakeCts.Token).ConfigureAwait(false);
+                    await MuxStreamProtocol.WriteConnectRequestAsync(
+                        earlyDataStream.AsStream(),
+                        target,
+                        handshakeCts.Token).ConfigureAwait(false);
+                }
+
+                using var result = await pending.CompleteAsync(handshakeCts.Token).ConfigureAwait(false);
+                Id = result.SessionId;
+                zeroRttAccepted = result.ZeroRttAccepted;
+                Initialized = true;
+
+                if (Logger.IsEnabled(LogLevel.Information))
+                {
+                    Logger.LogInformation(
+                        "Tunnel {Id} ({Transport}) authenticated (auth={Auth}, 0-RTT={ZeroRtt})",
+                        Id,
+                        TransportName,
+                        result.AuthenticatorName,
+                        zeroRttAccepted);
+                }
+
+                StartRuntimeLoops();
+            }
+            catch (OperationCanceledException ex) when (!cancellationToken.IsCancellationRequested && !_lifetimeCancellation.IsCancellationRequested)
+            {
+                await DisposeTransportStreamQuietlyAsync(earlyDataStream, abort: true).ConfigureAwait(false);
+                AbortTransport(MuxErrorCodes.AuthFailed);
+                throw new TunnelTransportException($"Shark {TransportName} handshake timed out after {_handshakeTimeout}.", ex);
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException || !cancellationToken.IsCancellationRequested)
+            {
+                await DisposeTransportStreamQuietlyAsync(earlyDataStream, abort: true).ConfigureAwait(false);
+                AbortTransport(MuxErrorCodes.AuthFailed);
+                throw new TunnelTransportException($"Shark {TransportName} handshake failed: {ex.Message}", ex);
+            }
+            catch
+            {
+                await DisposeTransportStreamQuietlyAsync(earlyDataStream, abort: true).ConfigureAwait(false);
+                AbortTransport(MuxErrorCodes.AuthFailed);
+                throw;
+            }
+
+            // Publish authenticated tunnel to pool immediately (caller holds the first lease).
+            onAuthenticated?.Invoke(this);
+
+            if (earlyDataStream is not null)
+            {
+                return await CompleteEarlyMuxStreamAsync(
+                    earlyDataStream,
+                    streamId,
+                    target,
+                    zeroRttAccepted,
+                    connectTimeout,
+                    cancellationToken).ConfigureAwait(false);
+            }
+
+            return await OpenMuxStreamAsync(streamId, target, connectTimeout, cancellationToken).ConfigureAwait(false);
+        }
+
+        private async Task<TunnelOpenResult> CompleteEarlyMuxStreamAsync(
+            ITransportStream earlyStream,
+            int streamId,
+            HostData target,
+            bool zeroRttAccepted,
+            TimeSpan connectTimeout,
+            CancellationToken cancellationToken)
+        {
+            using var connectCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, _lifetimeCancellation.Token);
+            connectCts.CancelAfter(connectTimeout);
+
+            try
+            {
+                var status = await MuxStreamProtocol.ReadConnectReplyAsync(earlyStream.AsStream(), connectCts.Token)
+                    .ConfigureAwait(false);
+
+                if (status != MuxConnectStatus.Connected)
+                {
+                    await DisposeTransportStreamQuietlyAsync(earlyStream, abort: false).ConfigureAwait(false);
+                    return TunnelOpenResult.Failure(status);
+                }
+
+                return TunnelOpenResult.Success(new MuxTunnelStream(streamId, target.Type, earlyStream));
+            }
+            catch (Exception ex) when (!zeroRttAccepted && CanRead && ex is not OperationCanceledException)
+            {
+                // If the server rejected the early stream during a 1-RTT fallback, transparently reopen a fresh stream.
+                await DisposeTransportStreamQuietlyAsync(earlyStream, abort: true).ConfigureAwait(false);
+                return await OpenMuxStreamAsync(streamId, target, connectTimeout, cancellationToken).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested && !_lifetimeCancellation.IsCancellationRequested)
+            {
+                await DisposeTransportStreamQuietlyAsync(earlyStream, abort: true).ConfigureAwait(false);
+                return TunnelOpenResult.Failure(MuxConnectStatus.TimedOut);
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                await DisposeTransportStreamQuietlyAsync(earlyStream, abort: true).ConfigureAwait(false);
+                throw;
+            }
+            catch (OperationCanceledException ex)
+            {
+                await DisposeTransportStreamQuietlyAsync(earlyStream, abort: true).ConfigureAwait(false);
+                throw new TunnelTransportException($"Tunnel {Id} closed while opening stream {streamId}.", ex);
+            }
+            catch (Exception ex)
+            {
+                await DisposeTransportStreamQuietlyAsync(earlyStream, abort: true).ConfigureAwait(false);
+                return ClassifyMuxStreamError(ex, streamId);
+            }
+        }
+
+        public async Task AuthAsync(CancellationToken cancellationToken = default)
+        {
+            if (_connection is null)
+            {
+                throw new InvalidOperationException("Transport connection must be established before calling AuthAsync.");
+            }
+
+            await EnsurePrimaryStreamAsync(cancellationToken).ConfigureAwait(false);
+
+            ISymmetricCipher? sendCipher = null;
+            ISymmetricCipher? receiveCipher = null;
+            try
+            {
+                string cipherName;
+                int cipherKeySize;
+                int cipherNonceSize;
+
+                if (_connection.SupportsNativeStreamMultiplexing)
+                {
+                    using var probeCipher = ServiceProvider.GetByConfiguration<ISymmetricCipher>();
+                    cipherName = probeCipher.Name;
+                    cipherKeySize = probeCipher.KeySize;
+                    cipherNonceSize = probeCipher.NonceSize;
+                }
+                else
+                {
+                    (sendCipher, receiveCipher) = ServiceProvider.CreateCipherPair();
+                    cipherName = sendCipher.Name;
+                    cipherKeySize = sendCipher.KeySize;
+                    cipherNonceSize = sendCipher.NonceSize;
+                }
+
+                using var handshakeCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, _lifetimeCancellation.Token);
+                handshakeCts.CancelAfter(_handshakeTimeout);
+
+                string cacheKey = EffectiveServerCacheKey;
+                using var result = await SharkHandshake.ExecuteClientAsync(
+                    _primaryStream!.AsStream(),
+                    Id,
+                    _authenticator,
+                    _keyMaterialDeriver,
+                    cipherName,
+                    cipherKeySize,
+                    cipherNonceSize,
+                    channelBinding: _connection.ChannelBinding,
+                    enableZeroRtt: false,
+                    earlyData: ReadOnlyMemory<byte>.Empty,
+                    cipherFactory: CreateTransientCipher,
+                    zeroRttCache: _zeroRttCache,
+                    serverCacheKey: cacheKey,
+                    cancellationToken: handshakeCts.Token).ConfigureAwait(false);
+
+                Id = result.SessionId;
+                if (!_connection.SupportsNativeStreamMultiplexing)
+                {
+                    _cipherSession = result.Keys.CreateClientSession(sendCipher!, receiveCipher!);
+                    sendCipher = null;
+                    receiveCipher = null;
+                    _disconnectLoopTask ??= RunDisconnectLoopAsync();
+                }
+
+                Initialized = true;
+
+                if (Logger.IsEnabled(LogLevel.Information))
+                {
+                    Logger.LogInformation(
+                        "Tunnel {Id} ({Transport}) authenticated (cipher={Cipher}, auth={Auth})",
+                        Id,
+                        TransportName,
+                        result.CipherName,
+                        result.AuthenticatorName);
+                }
+            }
+            catch (OperationCanceledException ex) when (!cancellationToken.IsCancellationRequested && !_lifetimeCancellation.IsCancellationRequested)
+            {
+                sendCipher?.Dispose();
+                receiveCipher?.Dispose();
+                AbortTransport(MuxErrorCodes.AuthFailed);
+                throw new SharkException($"Shark handshake timed out after {_handshakeTimeout}.", ex);
+            }
+            catch
+            {
+                sendCipher?.Dispose();
+                receiveCipher?.Dispose();
+                AbortTransport(MuxErrorCodes.AuthFailed);
+                throw;
+            }
+        }
+
+        public async Task<BlockData> FastConnectAsync(int id, HostData hostData, CancellationToken cancellationToken = default)
+        {
+            ArgumentNullException.ThrowIfNull(hostData);
+            hostData.Validate();
+
+            if (_connection is null)
+            {
+                throw new InvalidOperationException("Transport connection must be established before calling FastConnectAsync.");
+            }
+
+            if (_connection.SupportsNativeStreamMultiplexing)
+            {
+                throw new NotSupportedException(
+                    "Block-based FastConnectAsync applies to single-stream framed transports; native-multiplexed transports use ConnectAndOpenFirstStreamAsync.");
+            }
+
+            await EnsurePrimaryStreamAsync(cancellationToken).ConfigureAwait(false);
+
+            ISymmetricCipher? sendCipher = null;
+            ISymmetricCipher? receiveCipher = null;
+            bool zeroRttAccepted;
+            try
+            {
+                (sendCipher, receiveCipher) = ServiceProvider.CreateCipherPair();
+                string cacheKey = EffectiveServerCacheKey;
+                bool canZeroRtt = SharkHandshake.CanAttemptZeroRtt(_authenticator, _zeroRttCache, cacheKey);
+                byte[] earlyPayload = canZeroRtt
+                    ? ZeroRttConnectPayload.Encode(id, hostData)
+                    : [];
+
+                using var handshakeCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, _lifetimeCancellation.Token);
+                handshakeCts.CancelAfter(_handshakeTimeout);
+
+                using var result = await SharkHandshake.ExecuteClientAsync(
+                    _primaryStream!.AsStream(),
+                    Id,
+                    _authenticator,
+                    _keyMaterialDeriver,
+                    sendCipher.Name,
+                    sendCipher.KeySize,
+                    sendCipher.NonceSize,
+                    channelBinding: _connection.ChannelBinding,
+                    enableZeroRtt: canZeroRtt,
+                    earlyData: earlyPayload,
+                    cipherFactory: CreateTransientCipher,
+                    zeroRttCache: _zeroRttCache,
+                    serverCacheKey: cacheKey,
+                    cancellationToken: handshakeCts.Token).ConfigureAwait(false);
+
+                Id = result.SessionId;
+                _cipherSession = result.Keys.CreateClientSession(sendCipher, receiveCipher);
+                sendCipher = null;
+                receiveCipher = null;
+                zeroRttAccepted = result.ZeroRttAccepted;
+                Initialized = true;
+                _disconnectLoopTask ??= RunDisconnectLoopAsync();
+            }
+            catch
+            {
+                sendCipher?.Dispose();
+                receiveCipher?.Dispose();
+                AbortTransport(MuxErrorCodes.AuthFailed);
+                throw;
+            }
+
+            if (!zeroRttAccepted)
+            {
+                await ProxyToAsync(id, hostData, cancellationToken).ConfigureAwait(false);
+            }
+
+            var reply = await ReadBlockAsync(cancellationToken).ConfigureAwait(false);
+            if (reply is null)
+            {
+                throw new SharkException("Tunnel closed before receiving FastConnect reply block.");
+            }
+
+            return reply.Value;
+        }
+
+        private void StartRuntimeLoops()
+        {
+            lock (_stateLock)
+            {
+                if (_activeLeases == 0)
+                {
+                    _idleDeadlineTicks = Environment.TickCount64 + (long)_maxWaitTime.TotalMilliseconds;
+                }
+            }
+
+            if (_connection!.SupportsNativeStreamMultiplexing)
+            {
+                _readLoopTask ??= MonitorControlStreamAsync();
+            }
+            else
+            {
+                _disconnectLoopTask ??= RunDisconnectLoopAsync();
+                _readLoopTask ??= RunDemuxLoopAsync();
+            }
+
+            _idleMonitorTask ??= RunIdleMonitorAsync();
+        }
+
+        private async Task EnsurePrimaryStreamAsync(CancellationToken cancellationToken)
+        {
+            if (_primaryStream is not null)
+            {
                 return;
             }
-            var result = new byte[cipher.GetCiphertextLength(plaintext.Length)];
-            int written = cipher.Encrypt(plaintext, result);
-            block.Data = result.AsMemory(0, written);
+
+            _primaryStream = await _connection!.OpenStreamAsync(cancellationToken).ConfigureAwait(false);
         }
 
-        public void DecryptBlock(ref BlockData block)
+        Task<TunnelOpenResult> ITunnelClient.OpenStreamAsync(
+            int streamId,
+            HostData target,
+            TimeSpan connectTimeout,
+            CancellationToken cancellationToken)
         {
-            if (block.IsValid)
+            ArgumentNullException.ThrowIfNull(target);
+            target.Validate();
+
+            if (!Initialized || !CanRead || _connection is null)
             {
-                var cipher = Cipher;
-                if (cipher != null)
+                throw new TunnelTransportException($"Tunnel {Id} is not connected.");
+            }
+
+            if (_connection.SupportsNativeStreamMultiplexing)
+            {
+                return OpenMuxStreamAsync(streamId, target, connectTimeout, cancellationToken);
+            }
+
+            return OpenFramedStreamAsync(streamId, target, connectTimeout, cancellationToken);
+        }
+
+        private async Task<TunnelOpenResult> OpenFramedStreamAsync(
+            int streamId,
+            HostData target,
+            TimeSpan connectTimeout,
+            CancellationToken cancellationToken)
+        {
+            var stream = new TcpTunnelStream(this, streamId, target.Type);
+            if (!_streams.TryAdd(streamId, stream))
+            {
+                throw new SharkException($"Duplicate stream id {streamId} on tunnel {Id}.");
+            }
+
+            try
+            {
+                await ProxyToAsync(streamId, target, cancellationToken).ConfigureAwait(false);
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException || !cancellationToken.IsCancellationRequested)
+            {
+                stream.CloseLocal(sendDisconnect: false);
+                AbortTransport(MuxErrorCodes.ProtocolError);
+                throw new TunnelTransportException($"Failed to send CONNECT for stream {streamId} on tunnel {Id}.", ex);
+            }
+            catch
+            {
+                stream.CloseLocal(sendDisconnect: false);
+                throw;
+            }
+
+            return await AwaitFramedStreamConnectAsync(stream, connectTimeout, cancellationToken).ConfigureAwait(false);
+        }
+
+        private static async Task<TunnelOpenResult> AwaitFramedStreamConnectAsync(
+            TcpTunnelStream stream,
+            TimeSpan connectTimeout,
+            CancellationToken cancellationToken)
+        {
+            try
+            {
+                var status = await stream.WaitConnectAsync(connectTimeout, cancellationToken).ConfigureAwait(false);
+                if (status != MuxConnectStatus.Connected)
                 {
-                    var result = new byte[cipher.GetMaxPlaintextLength(block.Data.Length)];
-                    int written = cipher.Decrypt(block.Data.Span, result);
-                    block.Data = result.AsMemory(0, written);
+                    stream.CloseLocal(sendDisconnect: false);
+                    return TunnelOpenResult.Failure(status);
                 }
+
+                return TunnelOpenResult.Success(stream);
+            }
+            catch (TimeoutException)
+            {
+                // Single-stream connect timeout MUST NOT retire a healthy multiplexed tunnel!
+                stream.CloseLocal(sendDisconnect: true);
+                return TunnelOpenResult.Failure(MuxConnectStatus.TimedOut);
+            }
+            catch (TunnelTransportException)
+            {
+                stream.CloseLocal(sendDisconnect: false);
+                throw;
+            }
+            catch (OperationCanceledException)
+            {
+                stream.CloseLocal(sendDisconnect: true);
+                throw;
             }
         }
 
-        public void DecryptBlock(ref BlockData block, ReadOnlySpan<byte> ciphertext)
+        private async Task<TunnelOpenResult> OpenMuxStreamAsync(
+            int streamId,
+            HostData target,
+            TimeSpan connectTimeout,
+            CancellationToken cancellationToken)
         {
-            if (block.IsValid)
+            ITransportStream? nativeStream = null;
+            using var connectCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, _lifetimeCancellation.Token);
+            connectCts.CancelAfter(connectTimeout);
+
+            try
             {
-                var cipher = Cipher;
-                if (cipher == null)
+                nativeStream = await _connection!.OpenStreamAsync(connectCts.Token).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                throw;
+            }
+            catch (Exception ex)
+            {
+                AbortTransport(MuxErrorCodes.ProtocolError);
+                throw new TunnelTransportException($"Failed to open native stream on tunnel {Id}: {ex.Message}", ex);
+            }
+
+            try
+            {
+                await MuxStreamProtocol.WriteConnectRequestAsync(nativeStream.AsStream(), target, connectCts.Token)
+                    .ConfigureAwait(false);
+                var status = await MuxStreamProtocol.ReadConnectReplyAsync(nativeStream.AsStream(), connectCts.Token)
+                    .ConfigureAwait(false);
+
+                if (status != MuxConnectStatus.Connected)
                 {
-                    block.Data = ciphertext.ToArray();
-                    return;
+                    await DisposeTransportStreamQuietlyAsync(nativeStream, abort: false).ConfigureAwait(false);
+                    return TunnelOpenResult.Failure(status);
                 }
-                var result = new byte[cipher.GetMaxPlaintextLength(ciphertext.Length)];
-                int written = cipher.Decrypt(ciphertext, result);
-                block.Data = result.AsMemory(0, written);
+
+                var muxStream = new MuxTunnelStream(streamId, target.Type, nativeStream);
+                nativeStream = null;
+                return TunnelOpenResult.Success(muxStream);
+            }
+            catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested && !_lifetimeCancellation.IsCancellationRequested)
+            {
+                await DisposeTransportStreamQuietlyAsync(nativeStream, abort: true).ConfigureAwait(false);
+                return TunnelOpenResult.Failure(MuxConnectStatus.TimedOut);
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                await DisposeTransportStreamQuietlyAsync(nativeStream, abort: true).ConfigureAwait(false);
+                throw;
+            }
+            catch (OperationCanceledException ex)
+            {
+                await DisposeTransportStreamQuietlyAsync(nativeStream, abort: true).ConfigureAwait(false);
+                throw new TunnelTransportException($"Tunnel {Id} closed while opening stream {streamId}.", ex);
+            }
+            catch (Exception ex)
+            {
+                await DisposeTransportStreamQuietlyAsync(nativeStream, abort: true).ConfigureAwait(false);
+                return ClassifyMuxStreamError(ex, streamId);
             }
         }
 
-        public async Task Auth()
+        private TunnelOpenResult ClassifyMuxStreamError(Exception ex, int streamId)
         {
-            var block = new BlockData() { Id = Id, Type = BlockType.HAND_SHAKE, Data = _authenticator.GenerateChallenge() };
-
-            await WriteBlock(block);
-            block = await ReadBlock();
-
-
-            if (block.Type != BlockType.HAND_SHAKE || block.Id == 0)
+            if (ex is SharkException && CanRead)
             {
-                throw new SharkException("HandShake Failed, response invalid");
+                return TunnelOpenResult.Failure(MuxConnectStatus.GeneralFailure);
             }
 
+            // Distinguish single-stream aborts from connection-level failures without depending on System.Net.Quic.
+            bool connectionLevelFailure = !CanRead
+                || ex.Message.Contains("Connection", StringComparison.OrdinalIgnoreCase)
+                || ex.Message.Contains("idle", StringComparison.OrdinalIgnoreCase);
 
-            _authenticator.ValidateChallengeResponse(block.Data.Span);
-
-            if (Id == 0)
+            if (connectionLevelFailure)
             {
-                Id = block.Id;
-            }
-            else
-            {
-                if (Id != block.Id)
-                {
-                    throw new SharkException("Hand shake failed, id challenge failed");
-                }
+                AbortTransport(MuxErrorCodes.ProtocolError);
+                throw new TunnelTransportException($"Tunnel {Id} failed on stream {streamId}: {ex.Message}", ex);
             }
 
-            block = new BlockData
-            {
-                Id = Id,
-                Type = BlockType.HAND_SHAKE_RESPONSE,
-                Data = _authenticator.GenerateEncodedPassword()
-            };
-            await WriteBlock(block);
-            ConfigureCipher(_authenticator.DecodePassword(block.Data.Span));
-
-            Initialized = true;
+            return TunnelOpenResult.Failure(MuxConnectStatus.GeneralFailure);
         }
 
-        public async Task<BlockData> FastConnect(int id, HostData hostData)
+        public async Task ProxyToAsync(int id, HostData hostData, CancellationToken cancellationToken = default)
         {
-            var data = Encoding.UTF8.GetBytes(JsonSerializer.Serialize(hostData));
-            var password = _authenticator.GenerateEncodedPassword();
-            var block = new BlockData() { Id = id, Type = BlockType.FAST_CONNECT };
+            ArgumentNullException.ThrowIfNull(hostData);
+            hostData.Validate();
 
-            ConfigureCipher(_authenticator.DecodePassword(password));
-            block.Data = data;
-            EncryptBlock(ref block);
-
-            block.Data = FastConnectUtils.GenerateFastConnectData(Id, _authenticator.GenerateChallenge(), password, block.Data.Span);
-            await WriteBlock(block);
-
-            block = await ReadBlock();
-            DecryptBlock(ref block);
-
-            var resultId = BitConverter.ToInt32(block.Data.Span);
-
-            _authenticator.ValidateChallengeResponse(block.Data.Span[4..]);
-
-            if (Id == 0)
-            {
-                Id = resultId;
-            }
-            else
-            {
-                if (Id != resultId)
-                {
-                    throw new SharkException("FastConnect hand shake failed, id challenge failed");
-                }
-            }
-
-            Initialized = true;
-
-            return block;
-        }
-
-        public async Task ProxyTo(int id, HostData hostData)
-        {
-            var hostJsonData = Encoding.UTF8.GetBytes(JsonSerializer.Serialize(hostData));
+            byte[] hostJson = JsonSerializer.SerializeToUtf8Bytes(hostData);
             var block = new BlockData
             {
                 Id = id,
                 Type = BlockType.CONNECT,
-                Data = hostJsonData
+                Data = hostJson
             };
-            EncryptBlock(ref block);
-            await WriteBlock(block);
+
+            await WriteBlockAsync(block, cancellationToken).ConfigureAwait(false);
         }
 
+        public Task SendHalfCloseAsync(int id, CancellationToken cancellationToken = default)
+        {
+            var block = new BlockData
+            {
+                Id = id,
+                Type = BlockType.HALF_CLOSE,
+                Data = Memory<byte>.Empty
+            };
+
+            return WriteBlockAsync(block, cancellationToken);
+        }
 
         public void RemoveRemoteClient(int id)
         {
-            if (RemoteClients.Remove(id))
+            _remoteClients.TryRemove(id, out _);
+            if (_streams.TryRemove(id, out var stream))
             {
-                DisconnectQueue.Enqueue(id);
+                stream.CloseLocal(sendDisconnect: false);
+            }
+
+            if (Initialized && CanRead && !SupportsNativeStreamMultiplexing)
+            {
+                _disconnectChannel.Writer.TryWrite(id);
             }
         }
 
-        public async Task<BlockData> ReadBlock()
+        internal void UnregisterStream(int streamId, bool notifyServer)
         {
-            CancelIdleCloseTimer();
+            _streams.TryRemove(streamId, out _);
+            _remoteClients.TryRemove(streamId, out _);
+
+            if (notifyServer && Initialized && CanRead && !SupportsNativeStreamMultiplexing)
+            {
+                _disconnectChannel.Writer.TryWrite(streamId);
+            }
+        }
+
+        public async Task<BlockData?> ReadBlockAsync(CancellationToken cancellationToken = default)
+        {
+            if (_primaryStream is null || _cipherSession is null)
+            {
+                throw new InvalidOperationException("Framed tunnel is not authenticated.");
+            }
+
+            using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, _lifetimeCancellation.Token);
             try
             {
-                var readTask = ReadInternal();
-                if (!Initialized)
-                {
-                    return await readTask.WaitAsync(_maxWaitTime, _lifetimeCancellation.Token);
-                }
-
-                return await readTask.WaitAsync(_lifetimeCancellation.Token);
+                return await SharkFrameIO.ReadEncryptedBlockAsync(
+                    _primaryStream.AsStream(),
+                    _cipherSession,
+                    SharkDefaults.MaximumBlockLength,
+                    linkedCts.Token).ConfigureAwait(false);
             }
-            catch (TimeoutException ex)
+            catch (OperationCanceledException ex) when (_lifetimeCancellation.IsCancellationRequested && !cancellationToken.IsCancellationRequested)
             {
-                AbortTransport();
-                throw new SharkException($"Shark operation timed out after {_maxWaitTime}", ex);
+                throw new TunnelTransportException("Tunnel connection was closed.", ex);
             }
-            catch (OperationCanceledException ex) when (_lifetimeCancellation.IsCancellationRequested)
+            catch (OperationCanceledException)
             {
-                throw new SharkException("Shark connection was closed", ex);
-            }
-            catch
-            {
-                AbortTransport();
                 throw;
             }
+            catch (Exception ex)
+            {
+                AbortTransport(MuxErrorCodes.ProtocolError);
+                throw new TunnelTransportException($"Tunnel read failed: {ex.Message}", ex);
+            }
         }
 
-        public void CloseSend()
+        public Task WriteBlockAsync(BlockData block, CancellationToken cancellationToken = default)
         {
+            cancellationToken.ThrowIfCancellationRequested();
+            return WriteStreamBlockAsync(block);
+        }
+
+        /// <summary>
+        /// Writes an encrypted frame under the tunnel write lock using only tunnel lifetime + write timeout
+        /// cancellation so cancelling an individual stream can never corrupt mid-frame tunnel framing/nonce state.
+        /// </summary>
+        internal async Task WriteStreamBlockAsync(BlockData block)
+        {
+            if (_primaryStream is null || _cipherSession is null)
+            {
+                throw new TunnelTransportException("Framed tunnel is not authenticated.");
+            }
+
+            using var writeCts = CancellationTokenSource.CreateLinkedTokenSource(_lifetimeCancellation.Token);
+            writeCts.CancelAfter(_maxWaitTime);
+
             try
             {
-                _tcp.Client.Shutdown(SocketShutdown.Send);
-            }
-            catch (Exception)
-            {
-                Logger.LogWarning("Socket errored before shutdown and disconnect");
-            }
-        }
+                await SharkFrameIO.WriteEncryptedBlockAsync(
+                    _primaryStream.AsStream(),
+                    _cipherSession,
+                    block,
+                    _writeSemaphore,
+                    flush: true,
+                    cancellationToken: writeCts.Token).ConfigureAwait(false);
 
-        private async Task<BlockData> ReadInternal()
-        {
-            var block = await ReadHeader();
-            if (Logger.IsEnabled(LogLevel.Debug))
-            {
-                Logger.LogDebug("Receive {block}", block);
-            }
-            if (block.IsValid)
-            {
-                block.Data = await ReadData(block.Length);
-            }
-            block.Check();
-            return block;
-        }
-
-        public async Task WriteBlock(BlockData block)
-        {
-            CancelIdleCloseTimer();
-            try
-            {
-                await WriteInternal(block)
-                    .WaitAsync(_maxWaitTime, _lifetimeCancellation.Token);
-            }
-            catch (TimeoutException ex)
-            {
-                AbortTransport();
-                throw new SharkException($"Shark operation timed out after {_maxWaitTime}", ex);
-            }
-            catch (OperationCanceledException ex) when (_lifetimeCancellation.IsCancellationRequested)
-            {
-                throw new SharkException("Shark connection was closed", ex);
-            }
-            catch
-            {
-                AbortTransport();
-                throw;
-            }
-        }
-
-        private async Task WriteInternal(BlockData block)
-        {
-            await _writeSemaphore.WaitAsync(_lifetimeCancellation.Token);
-            try
-            {
-                var header = block.GenerateHeader().ToArray();
-                await WriteAsync(header);
-
-                if (block.Data.Length != 0)
+                if (Logger.IsEnabled(LogLevel.Debug))
                 {
-                    await WriteAsync(block.Data);
+                    Logger.LogDebug("Sent {Block} on tunnel {TunnelId}", block, Id);
                 }
-                await FlushAsync();
+            }
+            catch (OperationCanceledException ex) when (!_lifetimeCancellation.IsCancellationRequested)
+            {
+                AbortTransport(MuxErrorCodes.ProtocolError);
+                throw new TunnelTransportException($"Tunnel write timed out after {_maxWaitTime}.", ex);
+            }
+            catch (OperationCanceledException ex)
+            {
+                throw new TunnelTransportException("Tunnel connection was closed.", ex);
+            }
+            catch (Exception ex)
+            {
+                AbortTransport(MuxErrorCodes.ProtocolError);
+                throw new TunnelTransportException($"Tunnel write failed: {ex.Message}", ex);
+            }
+        }
+
+        private async Task RunDemuxLoopAsync()
+        {
+            Exception? fatalError = null;
+            try
+            {
+                var rawStream = _primaryStream!.AsStream();
+                while (CanRead)
+                {
+                    BlockData? maybeBlock = await SharkFrameIO.ReadEncryptedBlockAsync(
+                        rawStream,
+                        _cipherSession!,
+                        SharkDefaults.MaximumBlockLength,
+                        _lifetimeCancellation.Token).ConfigureAwait(false);
+
+                    if (maybeBlock is null)
+                    {
+                        if (Logger.IsEnabled(LogLevel.Information))
+                        {
+                            Logger.LogInformation("Tunnel {Id} ({Transport}) closed cleanly by peer", Id, TransportName);
+                        }
+                        break;
+                    }
+
+                    var block = maybeBlock.Value;
+                    if (Logger.IsEnabled(LogLevel.Debug))
+                    {
+                        Logger.LogDebug("Received {Block} on tunnel {TunnelId}", block, Id);
+                    }
+
+                    switch (block.Type)
+                    {
+                        case BlockType.CONNECTED:
+                            if (_streams.TryGetValue(block.Id, out var connectedStream))
+                            {
+                                connectedStream.CompleteConnect(MuxConnectStatus.Connected);
+                            }
+                            break;
+
+                        case BlockType.CONNECT_FAILED:
+                            if (_streams.TryRemove(block.Id, out var failedStream))
+                            {
+                                _remoteClients.TryRemove(block.Id, out _);
+                                var status = block.Data.Length >= 1
+                                    ? (MuxConnectStatus)block.Data.Span[0]
+                                    : MuxConnectStatus.GeneralFailure;
+                                failedStream.CompleteConnect(
+                                    status == MuxConnectStatus.Connected ? MuxConnectStatus.GeneralFailure : status);
+                            }
+                            break;
+
+                        case BlockType.DATA:
+                            if (_streams.TryGetValue(block.Id, out var dataStream))
+                            {
+                                await dataStream.EnqueueInboundDataAsync(block.Data, _lifetimeCancellation.Token).ConfigureAwait(false);
+                            }
+                            break;
+
+                        case BlockType.HALF_CLOSE:
+                            if (_streams.TryGetValue(block.Id, out var halfCloseStream))
+                            {
+                                halfCloseStream.CompleteInbound();
+                            }
+                            break;
+
+                        case BlockType.DISCONNECT:
+                            HandleRemoteDisconnect(block);
+                            break;
+
+                        case BlockType.PING:
+                            break;
+
+                        default:
+                            throw new SharkException($"Unexpected post-auth block type 0x{block.Type:X2} on tunnel {Id}.");
+                    }
+                }
+            }
+            catch (OperationCanceledException) when (_lifetimeCancellation.IsCancellationRequested)
+            {
+            }
+            catch (CryptographicException ex)
+            {
+                fatalError = new TunnelTransportException($"AEAD authentication failed on tunnel {Id}.", ex);
+                Logger.LogWarning(ex, "AEAD verification failed on tunnel {Id}; aborting tunnel", Id);
+            }
+            catch (SharkException ex)
+            {
+                fatalError = new TunnelTransportException($"Protocol framing error on tunnel {Id}: {ex.Message}", ex);
+                Logger.LogWarning(ex, "Protocol framing error on tunnel {Id}; aborting tunnel", Id);
+            }
+            catch (IOException ex) when (!CanRead)
+            {
+                fatalError = ex;
+            }
+            catch (Exception ex)
+            {
+                fatalError = ex;
+                if (CanRead)
+                {
+                    Logger.LogWarning(ex, "Tunnel {Id} ({Transport}) terminated due to transport error", Id, TransportName);
+                }
             }
             finally
             {
-                _writeSemaphore.Release();
-                if (Logger.IsEnabled(LogLevel.Debug))
+                AbortTransport(MuxErrorCodes.NoError);
+
+                foreach (var kvp in _streams)
                 {
-                    Logger.LogDebug("Sending {0}", block);
+                    if (_streams.TryRemove(kvp.Key, out var stream))
+                    {
+                        stream.OnTunnelFaulted(fatalError);
+                    }
                 }
+
+                _remoteClients.Clear();
+                NotifyTunnelClosed();
             }
         }
 
-        public ValueTask<int> ReadAsync(Memory<byte> buffer)
+        private async Task MonitorControlStreamAsync()
         {
-            return _stream.ReadAsync(buffer, _lifetimeCancellation.Token);
-        }
-
-        public ValueTask WriteAsync(ReadOnlyMemory<byte> buffer)
-        {
-            return _stream.WriteAsync(buffer, _lifetimeCancellation.Token);
-        }
-
-        public Task FlushAsync()
-        {
-            return _stream.FlushAsync(_lifetimeCancellation.Token);
-        }
-
-        private async Task<BlockData> ReadHeader()
-        {
-            var header = new byte[BlockData.HEADER_SIZE];
-            var needRead = BlockData.HEADER_SIZE;
-            var totalRead = 0;
-            var read = 0;
-            while ((read = await ReadAsync(new Memory<byte>(header, totalRead, needRead - totalRead))) != 0)
-            {
-                totalRead += read;
-
-                if (needRead == totalRead)
-                {
-                    break;
-                }
-            }
-
-            if (read == 0)
-            {
-                CloseConnection();
-            }
-
-            var valid = BlockData.TryParseHeader(new ReadOnlySpan<byte>(header, 0, totalRead), out var block);
-
-            if (!valid)
-            {
-                block.Type = BlockType.INVALID;
-                throw new SharkException("Parse block failed, header cannot be parsed!");
-            }
-            return block;
-        }
-
-        private async Task<byte[]> ReadData(int length)
-        {
-            if (length == 0)
-            {
-                return [];
-            }
-
-            var data = new byte[length];
-            var totalRead = 0;
-            int read;
-            while ((read = await ReadAsync(new Memory<byte>(data, totalRead, length - totalRead))) != 0)
-            {
-                totalRead += read;
-
-                if (length == totalRead)
-                {
-                    break;
-                }
-            }
-
-            if (read == 0)
-            {
-                CloseConnection();
-            }
-
-            return data;
-        }
-
-
-        private void CloseConnection()
-        {
-            AbortTransport();
-            if (Logger.IsEnabled(LogLevel.Information))
-            {
-                Logger.LogInformation("Shark no data to read, closed {id}", Id);
-            }
-        }
-
-        private async void OnDisconnectTimeout(object state)
-        {
-            if (Interlocked.Exchange(ref _disconnectCallbackRunning, 1) != 0)
-            {
-                return;
-            }
-
+            byte[] buffer = ArrayPool<byte>.Shared.Rent(64);
             try
             {
-                List<int> ids = [];
-                for (int i = 0; i < 256; i++)
+                while (CanRead && _primaryStream is not null)
                 {
-                    if (DisconnectQueue.TryDequeue(out var id))
+                    int read = await _primaryStream.ReadAsync(buffer.AsMemory(0, 64), _lifetimeCancellation.Token)
+                        .ConfigureAwait(false);
+                    if (read == 0)
                     {
-                        ids.Add(id);
-                    }
-                    else
-                    {
+                        if (Logger.IsEnabled(LogLevel.Information))
+                        {
+                            Logger.LogInformation("Tunnel {Id} ({Transport}) control stream closed cleanly by peer", Id, TransportName);
+                        }
                         break;
                     }
                 }
-
-                if (ids.Count > 0)
-                {
-                    try
-                    {
-                        await Disconnect(ids);
-                    }
-                    catch (Exception ex)
-                    {
-                        Logger.LogWarning(ex, "Failed to send disconnect notification; retiring shark client {Id}", Id);
-                        AbortTransport();
-                        return;
-                    }
-                }
-
-                if (RemoteClients.Count == 0 &&
-                    DisconnectQueue.IsEmpty &&
-                    Interlocked.CompareExchange(ref _closeTimerStarted, 1, 0) == 0)
-                {
-                    _closeTimer.Change(_maxWaitTime, Timeout.InfiniteTimeSpan);
-                }
             }
-            catch (ObjectDisposedException)
+            catch (OperationCanceledException) when (_lifetimeCancellation.IsCancellationRequested)
             {
+            }
+            catch (Exception ex)
+            {
+                if (CanRead)
+                {
+                    Logger.LogInformation(ex, "Tunnel {Id} ({Transport}) control stream closed", Id, TransportName);
+                }
             }
             finally
             {
-                Volatile.Write(ref _disconnectCallbackRunning, 0);
+                ArrayPool<byte>.Shared.Return(buffer);
+                AbortTransport(MuxErrorCodes.NoError);
+                NotifyTunnelClosed();
             }
         }
 
-        private void OnCloseTimeout(object state)
+        private void HandleRemoteDisconnect(BlockData block)
         {
-            Interlocked.Exchange(ref _closeTimerStarted, 0);
-            if (RemoteClients.Count != 0 || !DisconnectQueue.IsEmpty || Disposed)
+            if (block.Data.IsEmpty)
             {
+                if (block.Id != 0 && _streams.TryRemove(block.Id, out var singleStream))
+                {
+                    _remoteClients.TryRemove(block.Id, out _);
+                    singleStream.OnRemoteDisconnect();
+                }
                 return;
             }
 
-            Logger.LogWarning("Client {Id} has suspended for more than {MaxWaitTime}, closing", Id, _maxWaitTime);
-            AbortTransport();
-        }
-
-        private void CancelIdleCloseTimer()
-        {
-            if (Interlocked.Exchange(ref _closeTimerStarted, 0) == 0)
-            {
-                return;
-            }
-
+            List<int>? ids;
             try
             {
-                _closeTimer.Change(Timeout.Infinite, Timeout.Infinite);
+                ids = JsonSerializer.Deserialize<List<int>>(block.Data.Span);
             }
-            catch (ObjectDisposedException)
+            catch (JsonException ex)
+            {
+                throw new SharkException("Malformed DISCONNECT payload.", ex);
+            }
+
+            if (ids is null || ids.Count == 0)
+            {
+                return;
+            }
+
+            foreach (int id in ids)
+            {
+                _remoteClients.TryRemove(id, out _);
+                if (_streams.TryRemove(id, out var stream))
+                {
+                    stream.OnRemoteDisconnect();
+                }
+            }
+        }
+
+        private async Task RunDisconnectLoopAsync()
+        {
+            var batch = new List<int>(32);
+            var reader = _disconnectChannel.Reader;
+            try
+            {
+                while (await reader.WaitToReadAsync(_lifetimeCancellation.Token).ConfigureAwait(false))
+                {
+                    batch.Clear();
+                    while (batch.Count < 256 && reader.TryRead(out int id))
+                    {
+                        batch.Add(id);
+                    }
+
+                    if (batch.Count == 0 || !CanRead)
+                    {
+                        continue;
+                    }
+
+                    byte[] payload = JsonSerializer.SerializeToUtf8Bytes(batch);
+                    var block = new BlockData
+                    {
+                        Id = 0,
+                        Type = BlockType.DISCONNECT,
+                        Data = payload
+                    };
+
+                    await WriteStreamBlockAsync(block).ConfigureAwait(false);
+                }
+            }
+            catch (OperationCanceledException) when (_lifetimeCancellation.IsCancellationRequested)
+            {
+            }
+            catch (TunnelTransportException)
+            {
+                AbortTransport(MuxErrorCodes.ProtocolError);
+            }
+            catch (Exception ex)
+            {
+                if (CanRead)
+                {
+                    Logger.LogWarning(ex, "Disconnect writer loop failed on tunnel {Id}", Id);
+                }
+                AbortTransport(MuxErrorCodes.ProtocolError);
+            }
+        }
+
+        private async Task RunIdleMonitorAsync()
+        {
+            int intervalMs = Math.Clamp((int)(_maxWaitTime.TotalMilliseconds / 4), 250, 5000);
+            using var timer = new PeriodicTimer(TimeSpan.FromMilliseconds(intervalMs));
+            try
+            {
+                while (await timer.WaitForNextTickAsync(_lifetimeCancellation.Token).ConfigureAwait(false))
+                {
+                    bool shouldClose = false;
+                    lock (_stateLock)
+                    {
+                        if (!Disposed &&
+                            _closing == 0 &&
+                            _activeLeases == 0 &&
+                            _streams.IsEmpty &&
+                            _idleDeadlineTicks != 0 &&
+                            Environment.TickCount64 >= _idleDeadlineTicks)
+                        {
+                            _closing = 1;
+                            shouldClose = true;
+                        }
+                    }
+
+                    if (shouldClose)
+                    {
+                        if (Logger.IsEnabled(LogLevel.Information))
+                        {
+                            Logger.LogInformation("Tunnel {Id} ({Transport}) idle for {MaxWaitTime}; closing", Id, TransportName, _maxWaitTime);
+                        }
+                        AbortTransport(MuxErrorCodes.NoError);
+                        return;
+                    }
+                }
+            }
+            catch (OperationCanceledException)
             {
             }
         }
 
-        private void AbortTransport()
+        private void NotifyTunnelClosed()
+        {
+            if (Interlocked.Exchange(ref _tunnelClosedNotified, 1) == 0)
+            {
+                _tunnelClosed?.Invoke(this);
+            }
+        }
+
+        private void AbortTransport(long errorCode)
         {
             if (Interlocked.Exchange(ref _transportAborted, 1) != 0)
             {
                 return;
             }
+
+            Volatile.Write(ref _closing, 1);
+            _disconnectChannel.Writer.TryComplete();
 
             try
             {
@@ -527,162 +1306,263 @@ namespace Shark.Client
             {
             }
 
-            try
+            var conn = _connection;
+            if (conn is not null)
             {
-                _tcp.Client.Shutdown(SocketShutdown.Both);
+                _ = CloseConnectionQuietlyAsync(conn, errorCode);
             }
-            catch (Exception)
-            {
-            }
+        }
 
+        private static async Task CloseConnectionQuietlyAsync(ITransportConnection connection, long errorCode)
+        {
             try
             {
-                _tcp.Dispose();
+                using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(1));
+                await connection.CloseAsync(errorCode, cts.Token).ConfigureAwait(false);
             }
-            catch (Exception)
+            catch
             {
             }
         }
 
-        private void ConfigureKeepAlive(Socket socket, int maxWaitSeconds)
+        private static async ValueTask DisposeTransportStreamQuietlyAsync(ITransportStream? stream, bool abort)
         {
-            var keepAliveTime = maxWaitSeconds;
-            var keepAliveInterval = Math.Max(1, keepAliveTime / 3);
-            const int keepAliveRetryCount = 3;
-
-            try
+            if (stream is null)
             {
-                socket.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.KeepAlive, true);
-                socket.SetSocketOption(SocketOptionLevel.Tcp, SocketOptionName.TcpKeepAliveTime, keepAliveTime);
-                socket.SetSocketOption(SocketOptionLevel.Tcp, SocketOptionName.TcpKeepAliveInterval, keepAliveInterval);
-                socket.SetSocketOption(SocketOptionLevel.Tcp, SocketOptionName.TcpKeepAliveRetryCount, keepAliveRetryCount);
+                return;
             }
-            catch (Exception ex)
+
+            if (abort)
             {
-                Logger.LogWarning(ex, "Failed to configure TCP keep alive; platform defaults will be used");
                 try
                 {
-                    socket.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.KeepAlive, true);
+                    stream.Abort();
                 }
-                catch (Exception)
+                catch
                 {
                 }
             }
-        }
 
-        private async Task Disconnect(List<int> ids)
-        {
-            var block = new BlockData() { Id = 0, Type = BlockType.DISCONNECT };
-            var data = JsonSerializer.Serialize(ids);
-            block.Data = Encoding.UTF8.GetBytes(data);
-            EncryptBlock(ref block);
-            if (Logger.IsEnabled(LogLevel.Debug))
+            try
             {
-                Logger.LogDebug("Disconnect {0}", data);
+                await stream.DisposeAsync().ConfigureAwait(false);
             }
-            await WriteBlock(block);
+            catch
+            {
+            }
         }
 
         public int ChangeId(int id)
         {
+            int oldId = Id;
             Id = id;
-            return id;
+            return oldId;
         }
 
-        #region IDisposable Support
-
-        protected virtual void Dispose(bool disposing)
+        public Task<ISocketClient> ConnectToAsync(
+            int _,
+            IPAddress address,
+            int port,
+            RemoteType type = RemoteType.Tcp,
+            CancellationToken cancellationToken = default)
         {
-            lock (_syncRoot)
+            ArgumentNullException.ThrowIfNull(address);
+            return ConnectToAsync(_, address.ToString(), port, type, cancellationToken);
+        }
+
+        public async Task<ISocketClient> ConnectToAsync(
+            int _,
+            string address,
+            int port,
+            RemoteType type = RemoteType.Tcp,
+            CancellationToken cancellationToken = default)
+        {
+            ArgumentException.ThrowIfNullOrWhiteSpace(address);
+
+            var targetRemote = new HostData
             {
-                if (!Disposed)
+                Address = address,
+                Port = checked((ushort)port),
+                Type = RemoteType.Tcp
+            };
+
+            var connectOptions = new ProxyRemoteOptions
+            {
+                Remote = targetRemote,
+                MaxClientCount = _remoteOptions.MaxClientCount,
+                Transport = _remoteOptions.Transport,
+                ServerName = _remoteOptions.ServerName,
+                ServerCertificateSha256 = _remoteOptions.ServerCertificateSha256,
+                AllowSelfSignedServerCertificate = _remoteOptions.AllowSelfSignedServerCertificate,
+                MaxWaitTimeSeconds = _remoteOptions.MaxWaitTimeSeconds,
+                HandshakeTimeoutSeconds = _remoteOptions.HandshakeTimeoutSeconds
+            };
+
+            _serverCacheKey = BuildServerCacheKey(targetRemote);
+
+            using var connectCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, _lifetimeCancellation.Token);
+            connectCts.CancelAfter(_connectTimeout);
+            try
+            {
+                _connection = await _transport.ConnectAsync(connectOptions, connectCts.Token).ConfigureAwait(false);
+                return this;
+            }
+            catch (OperationCanceledException ex) when (!cancellationToken.IsCancellationRequested && !_lifetimeCancellation.IsCancellationRequested)
+            {
+                AbortTransport(MuxErrorCodes.NoError);
+                throw new SharkException($"Connecting to Shark server via '{TransportName}' timed out after {_connectTimeout}.", ex);
+            }
+            catch (OperationCanceledException ex) when (_lifetimeCancellation.IsCancellationRequested)
+            {
+                throw new SharkException($"Connecting to Shark server via '{TransportName}' was cancelled.", ex);
+            }
+            catch
+            {
+                AbortTransport(MuxErrorCodes.NoError);
+                throw;
+            }
+        }
+
+        public Task<ISocketClient> ConnectToAsync(
+            int id,
+            IPEndPoint endPoint,
+            RemoteType type = RemoteType.Tcp,
+            CancellationToken cancellationToken = default)
+        {
+            ArgumentNullException.ThrowIfNull(endPoint);
+            return ConnectToAsync(id, endPoint.Address, endPoint.Port, type, cancellationToken);
+        }
+
+        public ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
+        {
+            if (_primaryStream is null)
+            {
+                throw new InvalidOperationException("Tunnel stream is not connected.");
+            }
+            return _primaryStream.ReadAsync(buffer, cancellationToken);
+        }
+
+        public ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, CancellationToken cancellationToken = default)
+        {
+            if (_primaryStream is null)
+            {
+                throw new InvalidOperationException("Tunnel stream is not connected.");
+            }
+            return _primaryStream.WriteAsync(buffer, cancellationToken);
+        }
+
+        public Task FlushAsync(CancellationToken cancellationToken = default)
+        {
+            if (_primaryStream is null)
+            {
+                return Task.CompletedTask;
+            }
+            return _primaryStream.FlushAsync(cancellationToken).AsTask();
+        }
+
+        public void ShutdownSend()
+        {
+            if (_primaryStream is not null)
+            {
+                _ = _primaryStream.CompleteWritesAsync();
+            }
+        }
+
+        public async ValueTask DisposeAsync()
+        {
+            if (Interlocked.Exchange(ref _disposeState, 1) != 0)
+            {
+                return;
+            }
+
+            AbortTransport(MuxErrorCodes.NoError);
+            await AwaitBackgroundTasksAsync().ConfigureAwait(false);
+            await DisposeOwnedResourcesAsync().ConfigureAwait(false);
+            GC.SuppressFinalize(this);
+        }
+
+        public void Dispose()
+        {
+            if (Interlocked.Exchange(ref _disposeState, 1) != 0)
+            {
+                return;
+            }
+
+            AbortTransport(MuxErrorCodes.NoError);
+            _ = DisposeAfterTasksAsync();
+            GC.SuppressFinalize(this);
+        }
+
+        private async Task DisposeAfterTasksAsync()
+        {
+            await AwaitBackgroundTasksAsync().ConfigureAwait(false);
+            await DisposeOwnedResourcesAsync().ConfigureAwait(false);
+        }
+
+        private async Task AwaitBackgroundTasksAsync()
+        {
+            var tasks = new List<Task>(3);
+            if (_readLoopTask is not null) tasks.Add(_readLoopTask);
+            if (_disconnectLoopTask is not null) tasks.Add(_disconnectLoopTask);
+            if (_idleMonitorTask is not null) tasks.Add(_idleMonitorTask);
+
+            if (tasks.Count > 0)
+            {
+                try
                 {
-                    if (disposing)
-                    {
-                        AbortTransport();
-
-                        foreach (var remoteClient in RemoteClients.Values)
-                        {
-                            try
-                            {
-                                remoteClient.Dispose();
-                            }
-                            catch (Exception ex)
-                            {
-                                Logger.LogWarning(ex, "Failed to dispose remote client {Id}", remoteClient.Id);
-                            }
-                        }
-
-                        _stream?.Dispose();
-                        _tcp.Dispose();
-                        _disconnectTimer.Dispose();
-                        _closeTimer.Dispose();
-                        _lifetimeCancellation.Dispose();
-                        _authenticator.Dispose();
-                        _keyMaterialDeriver.Dispose();
-                        Cipher.Dispose();
-                        RemoteClients.Clear();
-                    }
-
-                    // set large fields to null.
-
-                    Disposed = true;
+                    await Task.WhenAll(tasks).ConfigureAwait(false);
+                }
+                catch
+                {
                 }
             }
         }
 
-        ~SharkClient()
+        private async ValueTask DisposeOwnedResourcesAsync()
         {
-            // Do not change this code. Put cleanup code in Dispose(bool disposing) above.
-            Dispose(false);
-        }
-
-        // This code added to correctly implement the disposable pattern.
-        public void Dispose()
-        {
-            // Do not change this code. Put cleanup code in Dispose(bool disposing) above.
-            Dispose(true);
-            GC.SuppressFinalize(this);
-        }
-        #endregion
-
-        public async Task<ISocketClient> ConnectTo(int _, IPAddress address, int port, RemoteType type = RemoteType.Tcp)
-        {
-            return await CompleteConnect(_tcp.ConnectAsync(address, port, _lifetimeCancellation.Token));
-        }
-
-        public async Task<ISocketClient> ConnectTo(int _, string address, int port, RemoteType type = RemoteType.Tcp)
-        {
-            return await CompleteConnect(_tcp.ConnectAsync(address, port, _lifetimeCancellation.Token));
-        }
-
-        public Task<ISocketClient> ConnectTo(int _, IPEndPoint endPoint, RemoteType type = RemoteType.Tcp)
-        {
-            return ConnectTo(_, endPoint.Address, endPoint.Port, type);
-        }
-
-        private async Task<ISocketClient> CompleteConnect(ValueTask connectTask)
-        {
-            try
+            if (Interlocked.Exchange(ref _resourcesDisposed, 1) != 0)
             {
-                await connectTask.AsTask().WaitAsync(_maxWaitTime, _lifetimeCancellation.Token);
-                _stream = _tcp.GetStream();
-                return this;
+                return;
             }
-            catch (TimeoutException ex)
+
+            foreach (var kvp in _streams)
             {
-                AbortTransport();
-                throw new SharkException($"Connecting to the shark server timed out after {_maxWaitTime}", ex);
+                if (_streams.TryRemove(kvp.Key, out var stream))
+                {
+                    stream.OnTunnelFaulted(null);
+                }
             }
-            catch (OperationCanceledException ex) when (_lifetimeCancellation.IsCancellationRequested)
+
+            _remoteClients.Clear();
+
+            if (_primaryStream is not null)
             {
-                throw new SharkException("Connecting to the shark server was cancelled", ex);
+                try
+                {
+                    await _primaryStream.DisposeAsync().ConfigureAwait(false);
+                }
+                catch
+                {
+                }
+                _primaryStream = null;
             }
-            catch
+
+            if (_connection is not null)
             {
-                AbortTransport();
-                throw;
+                try
+                {
+                    await _connection.DisposeAsync().ConfigureAwait(false);
+                }
+                catch
+                {
+                }
+                _connection = null;
             }
+
+            _cipherSession?.Dispose();
+            _writeSemaphore.Dispose();
+            _lifetimeCancellation.Dispose();
+            // NOTE: NEVER dispose singleton _authenticator, _keyMaterialDeriver, _transport, or _zeroRttCache!
         }
     }
 }

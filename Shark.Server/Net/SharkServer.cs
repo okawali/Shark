@@ -2,6 +2,8 @@ using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
 using Shark.Net;
 using Shark.Net.Server;
+using Shark.Options;
+using Shark.Utils;
 using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
@@ -13,18 +15,31 @@ namespace Shark.Server.Net
 {
     public abstract class SharkServer : ISharkServer
     {
+        private readonly record struct ClientRegistration(IServiceScope Scope, bool HoldsConnectionSlot);
+
         private readonly ConcurrentDictionary<int, ISharkClient> _clients = new();
-        private readonly ConcurrentDictionary<ISharkClient, IServiceScope> _clientScopes = new();
+        private readonly ConcurrentDictionary<ISharkClient, ClientRegistration> _clientRegistrations = new();
         private readonly Lock _clientIdentitySync = new();
+        private readonly SemaphoreSlim? _connectionSlots;
         private int _disposeState;
 
         public bool Disposed => Volatile.Read(ref _disposeState) != 0;
         public IDictionary<int, ISharkClient> Clients => _clients;
 
+        protected BindingOptions BindingOptions { get; }
         public abstract ILogger Logger { get; }
         public abstract IServiceProvider ServiceProvider { get; }
 
-        public event Action<ISharkClient> OnConnected;
+        public event Action<ISharkClient>? OnConnected;
+
+        protected SharkServer(BindingOptions? bindingOptions = null)
+        {
+            BindingOptions = bindingOptions ?? new BindingOptions();
+            if (BindingOptions.MaxConnections > 0)
+            {
+                _connectionSlots = new SemaphoreSlim(BindingOptions.MaxConnections, BindingOptions.MaxConnections);
+            }
+        }
 
         public ISharkServer OnClientConnected(Action<ISharkClient> onConnected)
         {
@@ -32,30 +47,76 @@ namespace Shark.Server.Net
             return this;
         }
 
-        public void RemoveClient(int id)
+        protected async ValueTask<bool> AcquireConnectionSlotAsync(CancellationToken token)
         {
-            ISharkClient client = null;
-            IServiceScope scope = null;
-
-            lock (_clientIdentitySync)
+            if (_connectionSlots is null)
             {
-                if (_clients.TryRemove(id, out client))
-                {
-                    _clientScopes.TryRemove(client, out scope);
-                }
+                return false;
             }
 
-            DisposeScope(scope, client?.Id ?? id);
+            await _connectionSlots.WaitAsync(token).ConfigureAwait(false);
+            return true;
         }
 
-        public void RemoveClient(ISharkClient client)
+        protected void ReleaseConnectionSlot()
         {
-            if (client == null)
+            if (_connectionSlots is null)
             {
                 return;
             }
 
-            IServiceScope scope = null;
+            try
+            {
+                _connectionSlots.Release();
+            }
+            catch (ObjectDisposedException)
+            {
+            }
+            catch (SemaphoreFullException)
+            {
+            }
+        }
+
+        internal bool IsClientIdInUse(int id, ISharkClient? excludeClient = null)
+        {
+            if (id <= 0)
+            {
+                return true;
+            }
+
+            return _clients.TryGetValue(id, out var existing) && !ReferenceEquals(existing, excludeClient);
+        }
+
+        public void RemoveClient(int id)
+        {
+            ISharkClient? client = null;
+            ClientRegistration registration = default;
+            bool hasRegistration = false;
+
+            lock (_clientIdentitySync)
+            {
+                if (_clients.TryRemove(id, out client) && client is not null)
+                {
+                    hasRegistration = _clientRegistrations.TryRemove(client, out registration);
+                }
+            }
+
+            if (hasRegistration)
+            {
+                CompleteClientRegistrationCleanup(registration, client?.Id ?? id);
+            }
+        }
+
+        public void RemoveClient(ISharkClient client)
+        {
+            if (client is null)
+            {
+                return;
+            }
+
+            ClientRegistration registration = default;
+            bool hasRegistration;
+
             lock (_clientIdentitySync)
             {
                 if (_clients.TryGetValue(client.Id, out var current) && ReferenceEquals(current, client))
@@ -73,15 +134,19 @@ namespace Shark.Server.Net
                         }
                     }
                 }
-                _clientScopes.TryRemove(client, out scope);
+
+                hasRegistration = _clientRegistrations.TryRemove(client, out registration);
             }
 
-            DisposeScope(scope, client.Id);
+            if (hasRegistration)
+            {
+                CompleteClientRegistrationCleanup(registration, client.Id);
+            }
         }
 
         internal bool TryChangeClientId(ISharkClient client, int oldId, int newId)
         {
-            if (client == null || newId == 0)
+            if (client is null || newId <= 0)
             {
                 return false;
             }
@@ -119,7 +184,7 @@ namespace Shark.Server.Net
             }
         }
 
-        protected void OnClientConnect(SharkClient client, IServiceScope scope)
+        protected void OnClientConnect(SharkClient client, IServiceScope scope, bool holdsConnectionSlot = false)
         {
             ArgumentNullException.ThrowIfNull(client);
             ArgumentNullException.ThrowIfNull(scope);
@@ -128,12 +193,14 @@ namespace Shark.Server.Net
             {
                 ObjectDisposedException.ThrowIf(Disposed, this);
 
-                if (!_clients.TryAdd(client.Id, client))
+                int candidateId = client.Id;
+                while (candidateId <= 0 || !_clients.TryAdd(candidateId, client))
                 {
-                    throw new SharkException($"A shark client with id {client.Id} already exists");
+                    candidateId = RandomIdGenerator.NewId();
+                    client.SetUnregisteredId(candidateId);
                 }
 
-                if (!_clientScopes.TryAdd(client, scope))
+                if (!_clientRegistrations.TryAdd(client, new ClientRegistration(scope, holdsConnectionSlot)))
                 {
                     _clients.TryRemove(client.Id, out _);
                     throw new SharkException($"Failed to track service scope for shark client {client.Id}");
@@ -151,9 +218,19 @@ namespace Shark.Server.Net
             }
         }
 
-        private void DisposeScope(IServiceScope scope, int clientId)
+        private void CompleteClientRegistrationCleanup(ClientRegistration registration, int clientId)
         {
-            if (scope == null)
+            if (registration.HoldsConnectionSlot)
+            {
+                ReleaseConnectionSlot();
+            }
+
+            DisposeScope(registration.Scope, clientId);
+        }
+
+        private void DisposeScope(IServiceScope? scope, int clientId)
+        {
+            if (scope is null)
             {
                 return;
             }
@@ -180,18 +257,26 @@ namespace Shark.Server.Net
             {
                 foreach (var client in _clients.Values.ToArray())
                 {
-                    client.Dispose();
+                    try
+                    {
+                        client.Dispose();
+                    }
+                    catch (Exception ex)
+                    {
+                        Logger.LogWarning(ex, "Failed to dispose shark client {Id}", client.Id);
+                    }
                 }
                 _clients.Clear();
 
-                foreach (var pair in _clientScopes.ToArray())
+                foreach (var pair in _clientRegistrations.ToArray())
                 {
-                    if (_clientScopes.TryRemove(pair.Key, out var scope))
+                    if (_clientRegistrations.TryRemove(pair.Key, out var registration))
                     {
-                        DisposeScope(scope, pair.Key.Id);
+                        CompleteClientRegistrationCleanup(registration, pair.Key.Id);
                     }
                 }
 
+                _connectionSlots?.Dispose();
                 OnConnected = null;
             }
         }
@@ -200,11 +285,6 @@ namespace Shark.Server.Net
         {
             Dispose(true);
             GC.SuppressFinalize(this);
-        }
-
-        ~SharkServer()
-        {
-            Dispose(false);
         }
         #endregion
 

@@ -1,13 +1,20 @@
-﻿using Microsoft.Extensions.DependencyInjection;
-using Microsoft.Extensions.Configuration;
+﻿using Microsoft.Extensions.Configuration;
+using Microsoft.Extensions.DependencyInjection;
 using Shark.DependencyInjection;
-using Shark.Security.Crypto;
+using Shark.Net.Transport;
 using Shark.Security.Authentication;
+using Shark.Security.Crypto;
 
 namespace Shark.Plugins
 {
     public interface IPlugin
     {
-        void Configure(IServiceCollection services, IConfiguration configuration, NamedServiceFactoryBuilder<ISymmetricCipher> cipher, NamedServiceFactoryBuilder<IKeyMaterialDeriver> keyMaterialDeriver, NamedServiceFactoryBuilder<IAuthenticator> authenticator);
+        void Configure(
+            IServiceCollection services,
+            IConfiguration configuration,
+            NamedServiceFactoryBuilder<ISymmetricCipher> cipher,
+            NamedServiceFactoryBuilder<IKeyMaterialDeriver> keyMaterialDeriver,
+            NamedServiceFactoryBuilder<IAuthenticator> authenticator,
+            NamedServiceFactoryBuilder<ITransport> transport);
     }
 }

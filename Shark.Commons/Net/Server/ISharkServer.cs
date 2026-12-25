@@ -11,7 +11,7 @@ namespace Shark.Net.Server
         IServiceProvider ServiceProvider { get; }
         bool Disposed { get; }
         IDictionary<int, ISharkClient> Clients { get; }
-        event Action<ISharkClient> OnConnected;
+        event Action<ISharkClient>? OnConnected;
         ILogger Logger { get; }
 
         ISharkServer OnClientConnected(Action<ISharkClient> onConnected);

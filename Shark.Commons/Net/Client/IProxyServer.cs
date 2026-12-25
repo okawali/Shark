@@ -16,7 +16,7 @@ namespace Shark.Net.Client
         IDictionary<int, ISharkClient> Sharks { get; }
         IDictionary<int, IProxyClient> Clients { get; }
 
-        Task<ISharkClient> GetOrCreateSharkClient();
+        Task<ISharkClient> GetOrCreateSharkClient(CancellationToken cancellationToken = default);
         Task Start(CancellationToken token);
 
         void RemoveClient(IProxyClient client);

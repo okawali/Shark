@@ -3,33 +3,45 @@ using System.Collections.Generic;
 
 namespace Shark.DependencyInjection
 {
-    internal class NamedServiceFactory<TService> : INamedServiceFactory<TService>
+    internal sealed class NamedServiceFactory<TService> : INamedServiceFactory<TService>
         where TService : class
     {
         private readonly IServiceProvider _services;
-        private readonly IDictionary<string, Type> _registrations;
+        private readonly Dictionary<string, Type> _registrations;
         private readonly string _fallback;
 
-        internal NamedServiceFactory(IServiceProvider services, IDictionary<string, Type> registrations, string fallback)
+        public string FallbackName => _fallback;
+        public IReadOnlyCollection<string> RegisteredNames => _registrations.Keys;
+
+        internal NamedServiceFactory(
+            IServiceProvider services,
+            Dictionary<string, Type> registrations,
+            string fallback)
         {
             _services = services;
             _registrations = registrations;
-            _fallback = fallback;
+            _fallback = fallback ?? string.Empty;
         }
 
-        public TService GetService(string name)
+        public TService GetService(string? name)
         {
-            name ??= _fallback;
+            var resolvedName = string.IsNullOrWhiteSpace(name)
+                ? _fallback
+                : name.Trim();
 
-            if (!_registrations.TryGetValue(name, out var type))
+            if (string.IsNullOrWhiteSpace(resolvedName) || !_registrations.TryGetValue(resolvedName, out var type))
             {
-                if (name == _fallback || !_registrations.TryGetValue(_fallback, out type))
-                {
-                    return default;
-                }
+                throw new InvalidOperationException(
+                    $"Service '{resolvedName}' for {typeof(TService).Name} is not registered. Available: {string.Join(", ", _registrations.Keys)}");
             }
 
-            return (TService)_services.GetService(type);
+            if (_services.GetService(type) is not TService service)
+            {
+                throw new InvalidOperationException(
+                    $"Registered service '{resolvedName}' ({type.FullName}) for {typeof(TService).Name} could not be resolved.");
+            }
+
+            return service;
         }
     }
 }

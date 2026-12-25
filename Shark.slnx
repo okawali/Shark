@@ -5,14 +5,15 @@
     <File Path="Directory.Build.props" />
     <File Path="Directory.Packages.props" />
     <File Path="LICENSE" />
-    <File Path="privoxy-config.txt" />
     <File Path="README.md" />
   </Folder>
   <Project Path="Shark.Client.Tool/Shark.Client.Tool.csproj" />
   <Project Path="Shark.Client/Shark.Client.csproj" />
   <Project Path="Shark.Commons/Shark.Commons.csproj" />
   <Project Path="Shark.Plugins/Shark.Plugins.csproj" />
+  <Project Path="Shark.Quic/Shark.Quic.csproj" />
   <Project Path="Shark.Server.Tool/Shark.Server.Tool.csproj" />
   <Project Path="Shark.Server/Shark.Server.csproj" />
   <Project Path="Shark.SimpleAuth/Shark.SimpleAuth.csproj" />
+  <Project Path="Shark.Tests/Shark.Tests.csproj" />
 </Solution>

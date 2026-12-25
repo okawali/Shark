@@ -7,19 +7,19 @@ namespace Shark.Data
         // SOCKS5 RSV/FRAG bytes are omitted from the tunneled packet.
         public const int RelayHeaderSize = 3;
 
-        public SocksRemote Remote { set; get; }
+        public SocksRemote Remote { set; get; } = new();
         public ReadOnlyMemory<byte> Data { set; get; }
 
         public static UdpPackData Parse(ReadOnlyMemory<byte> buffer)
         {
             if (!TryParse(buffer, out var packData))
             {
-                throw new ArgumentException("The UDP packet has an invalid SOCKS address header.", nameof(buffer));
+                throw new SharkException("The UDP packet has an invalid SOCKS address header.");
             }
-            return packData;
+            return packData!;
         }
 
-        public static bool TryParse(ReadOnlyMemory<byte> buffer, out UdpPackData result)
+        public static bool TryParse(ReadOnlyMemory<byte> buffer, out UdpPackData? result)
         {
             result = null;
             if (!SocksRemote.TryParse(buffer, out var remote, out var data))
@@ -28,7 +28,7 @@ namespace Shark.Data
             }
             result = new UdpPackData
             {
-                Remote = remote,
+                Remote = remote!,
                 Data = data
             };
             return true;
